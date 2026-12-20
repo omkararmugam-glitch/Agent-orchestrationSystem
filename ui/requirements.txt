@@ -1,0 +1,12 @@
+# Streamlit Community Cloud installs this file (it sits next to the main file, ui/streamlit_app.py).
+# Built-in mode: the agents run inside the Streamlit app with SQLite + embedded ChromaDB, no Redis/Postgres.
+streamlit>=1.45
+langgraph>=1.0
+langgraph-checkpoint-sqlite>=3.0
+langchain-core>=1.0
+langchain-openai>=1.0      # OpenAI-compatible client for FREE endpoints only (Groq, Cerebras, Gemini, OpenRouter :free, Ollama)
+sqlalchemy>=2.0
+chromadb>=1.0
+celery>=5.4                # imported by app.worker; runs in-process, no broker needed
+fastapi>=0.115
+httpx>=0.27

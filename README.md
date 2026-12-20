@@ -9,7 +9,7 @@ A multi-agent system with **supervisor delegation, tool use, persistent memory a
 | Reasoning | Planner (Plan-and-Solve), critic loop (Self-Refine), Reflexion lessons, Generative-Agents memory ranking. See [RESEARCH.md](RESEARCH.md). |
 | Memory | **PostgreSQL** (runs, timeline, escalations, LangGraph checkpoints) + **ChromaDB** (long-term semantic memory) |
 | Queue | **Redis + Celery** (runs and resumes are background jobs) |
-| Frontend | **Streamlit** dashboard over a **FastAPI** backend |
+| Frontend | Multi-page **Streamlit** app (live run view, agent-flow graph, human inbox, memory explorer) over a **FastAPI** backend |
 
 ## How it works
 
@@ -58,6 +58,38 @@ docker compose up --build
 ```
 Dashboard at http://localhost:8501, API docs at http://localhost:8080/docs.
 
+## Frontend
+
+The Streamlit app (`ui/`) has seven pages:
+
+| Page | What it does |
+|---|---|
+| 🏠 Dashboard | Run counts, a quick-task box, recent runs and the team with each agent's tools |
+| 🚀 Run a task | Example tasks, then a live view of the run that updates every 2 s while the team works |
+| 📜 Runs | Search and filter every run. Each run has tabs: **Answer** (download as .md), **Agent flow** (graph of the path the run took through planner → supervisor → workers → critic), **Timeline** (each agent turn, tool calls and results, filter by agent), **Plan & review** (the plan, every supervisor decision with its reason, critic verdicts, human escalations) and **Raw** JSON. Rerun or delete from here. Deep link: `/runs?run=<id>` |
+| 🙋 Human inbox | Answer questions (or one-click yes/no), approve or reject sensitive tools with an email preview, and see the history |
+| 🧠 Memory | Counts by kind (lessons, facts, run summaries, taught by you), semantic search with relevance scores, add and forget memories |
+| 📤 Outbox | Emails the agents "sent" after approval, linked to their runs |
+| ⚙️ System | Which free model each role uses, reasoning features, limits, guardrails, workers and tools |
+
+The theme is in `.streamlit/config.toml`. The UI only talks to the API (`API_URL`), so it can run on another machine.
+
+## Deploy free on Streamlit Community Cloud
+
+No server needed: when the Streamlit app can't reach a backend, it runs the agents **inside the app** (built-in mode: background threads, SQLite, embedded ChromaDB).
+
+1. Merge the latest code into `main` (or pick this branch when you deploy).
+2. On https://share.streamlit.io click **Create app**, then choose this repository and the branch.
+3. **Main file path:** `ui/streamlit_app.py`. Streamlit installs `ui/requirements.txt` next to it, a smaller list without Postgres, Redis or uvicorn.
+4. Under **Advanced settings → Secrets**, paste:
+   ```toml
+   GROQ_API_KEY = "gsk_..."   # free, no credit card: https://console.groq.com/keys
+   ```
+   With only this key, every role uses Groq. Without it, the app uses the offline rule-based model. See `.streamlit/secrets.toml.example` for the optional settings, such as extra free providers and a fallback chain.
+5. Click **Deploy**. To change secrets later, open **App settings → Secrets**. The app restarts by itself.
+
+Notes: in built-in mode, data lives in the app's temporary disk. It is wiped when Streamlit Cloud restarts or puts the app to sleep, so runs and memories don't last forever. Run `docker compose` for durable Postgres and Chroma storage. Set `API_URL` in secrets to use a separate backend instead, and set `EMBEDDED = "true"` to force built-in mode.
+
 ## Free AI setup
 
 Pick one or both (set `SUPERVISOR_PROVIDER`, `WORKER_PROVIDER`, `FALLBACK_PROVIDER` in `.env`):
@@ -85,6 +117,8 @@ Pick one or both (set `SUPERVISOR_PROVIDER`, `WORKER_PROVIDER`, `FALLBACK_PROVID
 | POST | `/escalations/{id}/resolve` | `{"answer": "..."}` or `{"approved": true, "note": ""}` |
 | GET/POST/DELETE | `/memories` | browse, search (`?q=`), add or delete long-term memory |
 | GET | `/outbox` | emails sent after approval (demo stub) |
+| POST/DELETE | `/runs/{id}/rerun`, `/runs/{id}` | start the same task again, delete a finished run |
+| GET | `/system`, `/stats` | configuration and counts for the dashboard |
 
 ## Tests
 ```bash
@@ -106,7 +140,9 @@ app/
   runner.py       runs/resumes a graph, logs events, records escalations
   worker.py       Celery app and tasks
   api.py          FastAPI backend
-ui/streamlit_app.py  dashboard
+ui/streamlit_app.py  Streamlit entry point (navigation, sidebar)
+ui/views/          one file per page
+ui/uilib/          API client, theme, run-trace parser and run view
 ```
 
 ## Ideas to extend it
