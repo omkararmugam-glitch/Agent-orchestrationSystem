@@ -101,14 +101,19 @@ def candidates(role: str) -> list[tuple[str, str]]:
     providers = [primary, *(p.strip().lower() for p in settings.fallback_provider.split(",") if p.strip())]
     if primary != "offline":
         providers += [p for p in PROVIDER_ORDER if _has_key(p)]
-    out: list[tuple[str, str]] = []
+    core: list[tuple[str, str]] = []
+    extras: list[tuple[str, str]] = []
     for p in dict.fromkeys(providers):
         if p in OPENAI_COMPATIBLE and not _has_key(p) and p != primary:
             continue  # a fallback without a key is skipped (the primary still errors loudly)
         if p not in FREE_PROVIDERS:
             raise ValueError(f"Provider '{p}' is not allowed. Use one of {sorted(FREE_PROVIDERS)} (free only).")
-        out += [(p, m) for m in _provider_models(p, role)]
-    return list(dict.fromkeys(out))
+        models = _provider_models(p, role)
+        core += [(p, m) for m in models[:2]]
+        extras += [(p, m) for m in models[2:]]
+    # Every provider's main models before any extra model: extras are capacity, not first choices
+    # (e.g. Groq's qwen cuts long tool arguments such as email bodies at ~1,000 characters).
+    return list(dict.fromkeys(core + extras))
 
 
 def label(provider: str, model: str) -> str:

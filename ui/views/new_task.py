@@ -1,3 +1,5 @@
+import time
+
 import streamlit as st
 
 from uilib import api
@@ -30,6 +32,11 @@ with st.form("new-task", border=True):
         if not task.strip():
             st.warning("Write a task first.")
         else:
+            last = st.session_state.get("_last_submit", ("", 0.0))
+            if last[0] == task.strip() and time.time() - last[1] < 15:
+                st.info("That task was just started. It's running below.", icon="⏳")
+                st.stop()
+            st.session_state["_last_submit"] = (task.strip(), time.time())
             run = api.post("/runs", {"task": task})
             st.session_state["selected_run"] = st.session_state["live_run"] = run["id"]
             st.toast(f"Run {run['id']} started", icon="🚀")

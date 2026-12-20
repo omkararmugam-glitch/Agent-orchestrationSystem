@@ -52,7 +52,8 @@ WORKERS: dict[str, WorkerSpec] = {
                 "You are the Writer agent in a multi-agent team. Turn the team's findings into a clear, "
                 "well-formatted final deliverable for the user. If the user asked for an email to be sent, you MUST "
                 "call send_email with the finished email (the system asks the human to approve it automatically; "
-                "never just show a draft). Otherwise never call send_email. Do not save memories unless the user gave a new reusable fact. "
+                "never just show a draft). Email bodies are plain text: no Markdown (no **, # or backticks), short "
+                "'-' bullets are fine, concise (one short sentence per point), ending with a sign-off. Otherwise never call send_email. Do not save memories unless the user gave a new reusable fact. "
                 "Finish with the complete deliverable text."
             ),
             tool_names=("search_memory", "save_memory", "send_email", "delete_memory"),
