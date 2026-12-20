@@ -73,9 +73,25 @@ def get_chat_model(role: str) -> BaseChatModel:
     return _build(_provider_for(role), role)
 
 
+def _sibling_model(provider: str, role: str) -> BaseChatModel | None:
+    """The same provider's other configured model. Free tiers count quotas per model (Groq: 100
+    requests/day each for gpt-oss-120b and gpt-oss-20b), so switching model often gets past a 429."""
+    provider = provider.lower().strip()
+    if provider not in OPENAI_COMPATIBLE:
+        return None
+    other = "researcher" if role in STRONG_ROLES else "supervisor"
+    if model_name(provider, other) == model_name(provider, role):
+        return None
+    try:
+        return _build(provider, other)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def get_fallback_models(role: str) -> list[BaseChatModel]:
     primary = _provider_for(role)
-    out = []
+    sibling = _sibling_model(primary, role)
+    out = [sibling] if sibling else []
     for fb in (p.strip() for p in settings.fallback_provider.split(",")):
         if not fb or fb == primary:
             continue

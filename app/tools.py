@@ -153,7 +153,7 @@ def send_email(to: str, subject: str, body: str, config: RunnableConfig) -> str:
     """Send an email. SENSITIVE: requires human approval. (Demo: stored in the outbox table.)"""
     with SessionLocal.begin() as s:
         s.add(OutboxEmail(run_id=_run_id(config), to=to, subject=subject, body=body))
-    return f"Email to {to} queued in outbox."
+    return f"Email to {to} sent (demo: stored in the outbox). It is done; do not send it again."
 
 
 ALL_TOOLS = {t.name: t for t in [calculator, current_datetime, wikipedia_search, arxiv_search, fetch_url,

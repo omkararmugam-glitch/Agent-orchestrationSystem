@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import traceback
 
 from langchain_core.messages import AIMessage, ToolMessage
@@ -34,6 +35,17 @@ def _describe(node: str, update: dict | None) -> list[str]:
     return out
 
 
+def friendly_error(e: Exception) -> str:
+    text = f"{type(e).__name__}: {e}"
+    if "429" in text or "RateLimit" in type(e).__name__:
+        wait = re.search(r"try again in ([\w.]+)", text)
+        return ("The free AI quota is used up for now" + (f" (try again in {wait.group(1)})" if wait else "") +
+                ". Groq's free tier allows about 100 requests a day per model, and one run takes 10-30. "
+                "Add another free provider as a fallback, e.g. GEMINI_API_KEY or CEREBRAS_API_KEY with "
+                "FALLBACK_PROVIDER=gemini,cerebras.\n\nDetails: " + text[:500])
+    return text
+
+
 def _drive(run_id: str, graph_input) -> str:
     graph = get_graph()
     config = {"configurable": {"thread_id": run_id}, "recursion_limit": 150}
@@ -58,7 +70,7 @@ def _drive(run_id: str, graph_input) -> str:
     except Exception as e:  # noqa: BLE001
         log.exception("run %s failed", run_id)
         add_event(run_id, "error", traceback.format_exc()[-3000:])
-        set_run(run_id, status="failed", error=f"{type(e).__name__}: {e}")
+        set_run(run_id, status="failed", error=friendly_error(e))
         return "failed"
 
 
