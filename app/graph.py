@@ -168,6 +168,10 @@ Rules:
 - If a worker reports that a tool failed or the information is not available, do NOT send them to try \
 the same thing again. Either ask the human for the missing information, or have the writer answer with what \
 is known and say clearly what is missing.
+- When the task asks for an email to be sent, delegate to the writer and tell them to call send_email. \
+Never ask the human to send it or to approve or review a draft email or action: sensitive tools such as send_email \
+pause for the human's approval automatically. When a worker reports "Done (with the human's approval)", \
+that action is complete: do not repeat it.
 - If the critic asked for a revision, fix exactly those issues (usually by delegating to the right worker) \
 before choosing FINISH again.
 - When the user's task is fully answered, choose FINISH and put the complete final answer in final_answer.
@@ -199,6 +203,9 @@ and a format that does not match what the user asked for. Any paper, author, URL
 researcher or analyst did not actually find is a fabrication: always ask for a revision then. \
 Do not nitpick style.
 
+Judge the answer's format only against what the user's TASK asks for. Plain text or Markdown is fine unless \
+the task itself asks for another format. The JSON rule below applies to YOUR reply, not to the answer.
+
 Reply with ONLY a JSON object:
 {"verdict": "pass" | "revise", "issues": "<what is wrong, empty if pass>", "suggestion": "<how to fix it>"}"""
 
@@ -213,6 +220,7 @@ URL = re.compile(r"https?://[^\s)\]>\"']+")
 ARXIV_ID = re.compile(r"\b\d{4}\.\d{4,5}\b")
 TITLE_LINE = re.compile(r"(?im)^\W*title\W*:\s*[\"'“‘]?(.+?)[\"'”’]?\s*$")
 QUOTED = re.compile(r"[\"“]([^\"”\n]{20,200})[\"”]")
+CITING = re.compile(r"(?i)\b(paper|arxiv|et al\.?|journal|proceedings|doi|preprint|published in|cited)\b")
 
 
 def _norm(text: str) -> str:
@@ -226,7 +234,9 @@ def ungrounded_sources(answer: str, evidence: str) -> list[str]:
     ev = _norm(evidence)
     raw_ev = evidence.lower()
     cited = {u.rstrip(".,;:") for u in URL.findall(answer)} | set(ARXIV_ID.findall(answer))
-    cited |= {t.strip() for t in TITLE_LINE.findall(answer)} | {q.strip() for q in QUOTED.findall(answer)}
+    cited |= {t.strip() for t in TITLE_LINE.findall(answer)}
+    if CITING.search(answer):  # a quoted string is a cited title only when the answer cites literature
+        cited |= {q.strip() for q in QUOTED.findall(answer) if "\\n" not in q and not q.rstrip().endswith(":")}
     missing = []
     for c in sorted(cited):
         found = c.lower() in raw_ev if c.startswith("http") or ARXIV_ID.fullmatch(c) else _norm(c) in ev
@@ -394,6 +404,24 @@ def tool_allowed(tool_name: str, task: str) -> bool:
     return True
 
 
+def flatten_scratch(scratch: list) -> list:
+    """The tool loop as one plain-text message. Used when tools are no longer offered: hosted APIs
+    (e.g. Groq) reject a request that has tool calls in its history but no tools, and models that still
+    see tool calls tend to call another one ("Tool choice is none, but model called a tool")."""
+    lines = []
+    for m in scratch:
+        if isinstance(m, AIMessage) and m.tool_calls:
+            lines += [f"- called {c['name']}({json.dumps(c['args'])[:300]})" for c in m.tool_calls]
+        elif isinstance(m, ToolMessage):
+            lines.append(f"  result: {str(m.content)[:1500]}")
+        elif str(m.content).strip():
+            lines.append(str(m.content)[:1500])
+    if not lines:
+        return []
+    return [HumanMessage(content="Your tool work so far:\n" + "\n".join(lines) +
+                         "\n\nYou have no more tool calls. Reply now with your result as plain text.")]
+
+
 def make_worker_node(name: str):
     spec = WORKERS[name]
 
@@ -404,21 +432,41 @@ def make_worker_node(name: str):
         scratch = state.get("scratch", [])
         rounds = sum(1 for m in scratch if isinstance(m, AIMessage))
         allowed = [t for t in spec.tools if tool_allowed(t.name, state["task"])]
-        tools = allowed if rounds < MAX_TOOL_ROUNDS else None
-        reply = _model(name, tools).invoke([SystemMessage(content=spec.system_prompt), context, *scratch])
-        if getattr(reply, "tool_calls", None) and tools:
-            return {"scratch": [reply]}
-        text = _clean_worker_output(text_of(reply))
-        if not text:  # small models sometimes emit an unusable tool call (e.g. to a hidden tool) and no text
+        system = SystemMessage(content=spec.system_prompt)
+        text, error = "", None
+        try:
+            # Tools stay bound even after the round limit: hosted APIs (Groq) reject a reply that calls a tool
+            # when none are offered, and reasoning models (gpt-oss) sometimes call one anyway.
+            reply = _model(name, allowed or None).invoke([system, context, *scratch])
+            if getattr(reply, "tool_calls", None) and rounds < MAX_TOOL_ROUNDS:
+                return {"scratch": [reply]}
+            text = _clean_worker_output(text_of(reply))
+        except Exception as e:  # noqa: BLE001  (e.g. a provider rejecting a malformed tool call)
+            error = e
+        if not text:  # out of tool rounds, or an unusable reply: ask for plain text, without any tool context
             nudge = HumanMessage(content="Reply now with your result as plain text. Do not call any tools.")
-            text = _clean_worker_output(text_of(
-                _model(name).invoke([SystemMessage(content=spec.system_prompt), context, *scratch, nudge])))
+            try:
+                text = _clean_worker_output(text_of(
+                    _model(name).invoke([system, context, *flatten_scratch(scratch), nudge])))
+            except Exception as e:  # noqa: BLE001
+                if not any(isinstance(m, ToolMessage) for m in scratch):
+                    raise error or e  # nothing to salvage (e.g. every free quota is used up): fail visibly
+                text = ""
         if not text:  # empty reply: fall back to the last tool result so the work isn't lost
             last = next((m for m in reversed(scratch) if isinstance(m, ToolMessage)), None)
             text = f"(no summary) Last tool result: {str(last.content)[:1500]}" if last else "(no output)"
+        done = [f"{m.name} → {m.content}" for m in scratch if isinstance(m, ToolMessage)
+                and m.name in settings.sensitive_tools and not str(m.content).startswith(("REJECTED", "Duplicate", "Already"))]
+        if done:  # make side effects explicit, so the supervisor doesn't ask for them again
+            text += "\n\nDone (with the human's approval): " + "; ".join(d[:200] for d in done)
         return {"messages": [AIMessage(content=text, name=name)]}
 
     return worker_node
+
+
+def already_sent(evidence: list[str]) -> set[str]:
+    """Recipients that send_email already reached in this run (so a confused model can't send twice)."""
+    return {m.group(1).lower() for e in evidence if (m := re.match(r"send_email: Email to (\S+) sent", e))}
 
 
 def make_tool_node(name: str):
@@ -426,7 +474,9 @@ def make_tool_node(name: str):
 
     def tool_node(state: State, config: RunnableConfig) -> dict:
         calls = state["scratch"][-1].tool_calls
-        sensitive = [c for c in calls if c["name"] in settings.sensitive_tools]
+        already = already_sent(state.get("evidence", []) or [])
+        repeats = {c["id"] for c in calls if c["name"] == "send_email" and str(c["args"].get("to", "")).lower() in already}
+        sensitive = [c for c in calls if c["name"] in settings.sensitive_tools and c["id"] not in repeats]
         approved, note = True, ""
         if sensitive:
             # Pauses the graph. Resumed with Command(resume={"approved": bool, "note": str}).
@@ -445,7 +495,10 @@ def make_tool_node(name: str):
         out = []
         for c in calls:
             sig = (c["name"], json.dumps(c["args"], sort_keys=True))
-            if sig in seen:
+            if c["id"] in repeats:
+                out.append(ToolMessage(content=f"Already sent to {c['args'].get('to')} earlier in this run; not sent "
+                                               "again. The email task is done.", tool_call_id=c["id"], name=c["name"]))
+            elif sig in seen:
                 out.append(ToolMessage(content=f"Duplicate call skipped: you already called {c['name']} with these "
                                                f"arguments. Result was: {str(seen[sig])[:800]}. Do not repeat it; "
                                                "try something different or finish with what you have.",
@@ -461,7 +514,7 @@ def make_tool_node(name: str):
                 except Exception as e:  # noqa: BLE001
                     out.append(ToolMessage(content=f"Tool error: {e}", tool_call_id=c["id"], name=c["name"]))
         evidence = [f"{m.name}: {str(m.content)[:3000]}" for m in out
-                    if isinstance(m, ToolMessage) and not str(m.content).startswith(("Duplicate call", "REJECTED"))]
+                    if isinstance(m, ToolMessage) and not str(m.content).startswith(("Duplicate call", "REJECTED", "Already sent"))]
         return {"scratch": out, "evidence": evidence}
 
     return tool_node
@@ -493,7 +546,8 @@ def critic_node(state: State) -> dict:
                 "messages": [AIMessage(content=note, name="critic")]}
     prompt = [SystemMessage(content=CRITIC_PROMPT),
               HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\n"
-                                   f"PROPOSED FINAL ANSWER:\n{answer}\n\nJSON only.")]
+                                   f"PROPOSED FINAL ANSWER:\n{answer}\n\n"
+                                   "Your verdict as a JSON object only.")]
     try:
         verdict = parse_verdict(text_of(_model("critic", json_mode=True).invoke(prompt)))
     except Exception as e:  # noqa: BLE001  (a failing critic must never sink a finished run)

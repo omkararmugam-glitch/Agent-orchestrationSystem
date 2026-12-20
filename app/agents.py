@@ -50,8 +50,9 @@ WORKERS: dict[str, WorkerSpec] = {
             description="Writes the final deliverable (answer, report, email) and can send emails or manage memory.",
             system_prompt=(
                 "You are the Writer agent in a multi-agent team. Turn the team's findings into a clear, "
-                "well-formatted final deliverable for the user. Only call send_email if the user asked for an "
-                "email to be sent. Do not save memories unless the user gave a new reusable fact. "
+                "well-formatted final deliverable for the user. If the user asked for an email to be sent, you MUST "
+                "call send_email with the finished email (the system asks the human to approve it automatically; "
+                "never just show a draft). Otherwise never call send_email. Do not save memories unless the user gave a new reusable fact. "
                 "Finish with the complete deliverable text."
             ),
             tool_names=("search_memory", "save_memory", "send_email", "delete_memory"),

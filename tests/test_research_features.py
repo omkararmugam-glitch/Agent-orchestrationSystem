@@ -229,3 +229,57 @@ def test_human_question_cap(monkeypatch):
     for q in ("a?", "b?"):
         msgs += [AIMessage(content=f"→ human: {q}", name="supervisor"), HumanMessage(content="yes", name="human_operator")]
     assert graph_mod.supervisor_node({"task": "look up order 1234", "steps": 1, "messages": msgs})["next"] == "writer"
+
+
+def test_grounding_ignores_quotes_when_nothing_is_cited():
+    from app.graph import ungrounded_sources
+
+    calc = 'Steps: "Convert the percentage to a decimal first" then multiply. 15% of 2400 is 360.'
+    assert ungrounded_sources(calc, "calculator: 360") == []
+    paper = 'See the paper "Imaginary Agents Improve Everything Forever" (arXiv 2501.99999).'
+    assert ungrounded_sources(paper, "")  # still flags invented papers
+
+
+def test_flatten_scratch_drops_tool_call_structure():
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from app.graph import flatten_scratch
+
+    scratch = [AIMessage(content="", tool_calls=[{"name": "calculator", "args": {"expression": "2+2"}, "id": "c1"}]),
+               ToolMessage(content="4", tool_call_id="c1", name="calculator")]
+    out = flatten_scratch(scratch)
+    assert len(out) == 1 and isinstance(out[0], HumanMessage)
+    assert "calculator" in out[0].content and "result: 4" in out[0].content
+    assert flatten_scratch([]) == []
+
+
+def test_same_provider_other_model_is_first_fallback(monkeypatch):
+    from app import llm
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "supervisor_provider", "groq")
+    monkeypatch.setattr(settings, "worker_provider", "groq")
+    monkeypatch.setattr(settings, "fallback_provider", "")
+    monkeypatch.setattr(settings, "groq_api_key", "test-key")
+    fbs = llm.get_fallback_models("supervisor")
+    assert [m.model_name for m in fbs] == [settings.groq_worker_model]
+    assert [m.model_name for m in llm.get_fallback_models("analyst")] == [settings.groq_supervisor_model]
+
+
+def test_already_sent_recipients_are_detected():
+    from app.graph import already_sent
+
+    ev = ["send_email: Email to Me@Example.com sent (demo: stored in the outbox). It is done; do not send it again.",
+          "calculator: 4"]
+    assert already_sent(ev) == {"me@example.com"}
+
+
+def test_rate_limit_errors_are_explained():
+    from app.runner import friendly_error
+
+    class OpenAIRateLimitError(Exception):
+        pass
+
+    msg = friendly_error(OpenAIRateLimitError("Error code: 429 - Rate limit reached ... Please try again in 14m24s."))
+    assert "quota is used up" in msg and "14m24s" in msg and "FALLBACK_PROVIDER" in msg
+    assert friendly_error(ValueError("boom")) == "ValueError: boom"
