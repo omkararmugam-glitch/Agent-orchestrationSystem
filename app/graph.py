@@ -468,7 +468,8 @@ def make_worker_node(name: str):
             last = next((m for m in reversed(scratch) if isinstance(m, ToolMessage)), None)
             text = f"(no summary) Last tool result: {str(last.content)[:1500]}" if last else "(no output)"
         done = [f"{m.name} → {m.content}" for m in scratch if isinstance(m, ToolMessage)
-                and m.name in settings.sensitive_tools and not str(m.content).startswith(("REJECTED", "Duplicate", "Already"))]
+                and m.name in settings.sensitive_tools
+                and not str(m.content).startswith(("REJECTED", "Duplicate", "Already", f"{m.name} NOT", f"{m.name} failed"))]
         if done:  # make side effects explicit, so the supervisor doesn't ask for them again
             text += "\n\nDone (with the human's approval): " + "; ".join(d[:200] for d in done)
         return {"messages": [AIMessage(content=text, name=name)]}
@@ -481,14 +482,63 @@ def already_sent(evidence: list[str]) -> set[str]:
     return {m.group(1).lower() for e in evidence if (m := re.match(r"send_email: Email to (\S+) sent", e))}
 
 
+MD_BOLD = re.compile(r"(\*\*|__)(.+?)\1", re.S)
+MD_HEADING = re.compile(r"(?m)^\s{0,3}#{1,6}\s+")
+MD_BULLET = re.compile(r"(?m)^(\s*)[*+]\s+")
+MD_CODE = re.compile(r"`([^`\n]+)`")
+MD_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
+
+
+def to_plain_text(text: str) -> str:
+    """Email bodies are plain text: drop Markdown markers that would show up as raw ** and #."""
+    text = MD_BOLD.sub(r"\2", text)
+    text = MD_HEADING.sub("", text)
+    text = MD_BULLET.sub(r"\1- ", text)
+    text = MD_CODE.sub(r"\1", text)
+    text = MD_LINK.sub(r"\1 (\2)", text)
+    return re.sub(r"(?<![*\w])\*(?!\s)([^*\n]+?)\*(?![*\w])", r"\1", text)
+
+
+def clean_tool_call(call: dict) -> dict:
+    if call["name"] == "send_email" and isinstance(call.get("args", {}).get("body"), str):
+        return {**call, "args": {**call["args"], "body": to_plain_text(call["args"]["body"])}}
+    return call
+
+
+CJK = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]")
+
+
+def tool_call_problem(call: dict) -> str | None:
+    """Catch an email body the model cut off mid-sentence (seen with some free models, whose tool
+    arguments stop at ~1,000 characters), so the human never has to approve half an email."""
+    if call["name"] != "send_email":
+        return None
+    body = str(call.get("args", {}).get("body", "")).rstrip()
+    if not body:
+        return "send_email failed: the body is empty. Call send_email again with the complete email."
+    tail = body[-1]
+    cut = (CJK.search(tail) and len(CJK.findall(body)) <= 2) or tail in "(,:;-–—[{/&" or \
+        (len(body) > 600 and tail.isalpha() and not re.search(r"(?i)(regards|thanks|thank you|best|cheers|sincerely)"
+                                                              r"[\s,!.]*\n?.{0,60}$", body[-120:], re.S))
+    if cut:
+        limit = max(400, min(700, len(body) - 200))
+        return ("send_email NOT sent: the email body came through cut off mid-sentence (it ends with "
+                f"\"{body[-40:]}\"), which happens when a long body is generated in one tool call. Call send_email "
+                f"again with a complete but more concise body of about {limit} characters: one short sentence per "
+                "point, plain text, ending with a sign-off. Do not ask the human about this.")
+    return None
+
+
 def make_tool_node(name: str):
     tools = {t.name: t for t in WORKERS[name].tools}
 
     def tool_node(state: State, config: RunnableConfig) -> dict:
-        calls = state["scratch"][-1].tool_calls
+        calls = [clean_tool_call(c) for c in state["scratch"][-1].tool_calls]
+        broken = {c["id"]: problem for c in calls if (problem := tool_call_problem(c))}
+        calls_ok = [c for c in calls if c["id"] not in broken]
         already = already_sent(state.get("evidence", []) or [])
-        repeats = {c["id"] for c in calls if c["name"] == "send_email" and str(c["args"].get("to", "")).lower() in already}
-        sensitive = [c for c in calls if c["name"] in settings.sensitive_tools and c["id"] not in repeats]
+        repeats = {c["id"] for c in calls_ok if c["name"] == "send_email" and str(c["args"].get("to", "")).lower() in already}
+        sensitive = [c for c in calls_ok if c["name"] in settings.sensitive_tools and c["id"] not in repeats]
         approved, note = True, ""
         if sensitive:
             # Pauses the graph. Resumed with Command(resume={"approved": bool, "note": str}).
@@ -507,7 +557,9 @@ def make_tool_node(name: str):
         out = []
         for c in calls:
             sig = (c["name"], json.dumps(c["args"], sort_keys=True))
-            if c["id"] in repeats:
+            if c["id"] in broken:
+                out.append(ToolMessage(content=broken[c["id"]], tool_call_id=c["id"], name=c["name"]))
+            elif c["id"] in repeats:
                 out.append(ToolMessage(content=f"Already sent to {c['args'].get('to')} earlier in this run; not sent "
                                                "again. The email task is done.", tool_call_id=c["id"], name=c["name"]))
             elif sig in seen:

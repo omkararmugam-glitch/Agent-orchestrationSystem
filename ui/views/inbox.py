@@ -66,7 +66,10 @@ with tab_h:
         st.caption("No resolved escalations yet.")
     for e in done:
         p, r = e["payload"], e.get("response") or {}
-        if e["kind"] == "tool_approval":
+        if e["status"] == "superseded":
+            what = p.get("question") or "Approve " + ", ".join(c.get("name", "?") for c in p.get("calls", []))
+            ans = "↪ replaced by a newer request"
+        elif e["kind"] == "tool_approval":
             what = "Approve " + ", ".join(c.get("name", "?") for c in p.get("calls", []))
             ans = ("✅ approved" if r.get("approved") else "⛔ rejected") + (f" — {r['note']}" if r.get("note") else "")
         else:

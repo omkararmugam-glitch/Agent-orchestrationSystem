@@ -265,13 +265,13 @@ def test_free_model_pool_order(monkeypatch):
     monkeypatch.setattr(settings, "cerebras_api_key", "c-key")
     monkeypatch.setattr(settings, "gemini_api_key", "")
     sup = llm.candidates("supervisor")
-    assert sup[:3] == [("groq", settings.groq_supervisor_model), ("groq", settings.groq_worker_model),
-                       ("groq", "qwen/qwen3.8-27b")]
+    assert sup[:2] == [("groq", settings.groq_supervisor_model), ("groq", settings.groq_worker_model)]
+    assert sup.index(("cerebras", settings.cerebras_supervisor_model)) < sup.index(("groq", "qwen/qwen3.8-27b"))
     assert ("cerebras", settings.cerebras_supervisor_model) in sup      # keyed providers join automatically
     assert not any(p == "gemini" for p, _ in sup)                       # no key, not used
     assert llm.candidates("analyst")[0] == ("groq", settings.groq_worker_model)
-    assert [m.model_name for m in llm.get_fallback_models("supervisor")][:2] == [settings.groq_worker_model,
-                                                                                 "qwen/qwen3.8-27b"]
+    assert [m.model_name for m in llm.get_fallback_models("supervisor")][0] == settings.groq_worker_model
+    assert llm.candidates("supervisor")[-1] == ("groq", "qwen/qwen3.8-27b")   # extras go last
 
 
 def test_offline_mode_never_calls_cloud_models(monkeypatch):
@@ -388,3 +388,48 @@ def test_gemini_gets_tool_history_as_text():
     out = tool_turns_as_text(msgs)
     assert [type(m).__name__ for m in out] == ["SystemMessage", "HumanMessage", "HumanMessage"]
     assert "calculator" in out[-1].content and "42" in out[-1].content
+
+
+
+def test_email_bodies_become_plain_text():
+    from app.graph import to_plain_text
+
+    md = "Hi,\n\n**What is LangGraph?**\n## Use cases\n* **Stateful graphs:** nodes and `edges`\n" \
+         "See [docs](https://example.com/x).\n\nBest,\nTeam"
+    out = to_plain_text(md)
+    assert "**" not in out and "#" not in out and "`" not in out
+    assert "What is LangGraph?" in out and "- Stateful graphs: nodes and edges" in out
+    assert "docs (https://example.com/x)" in out
+
+
+def test_cut_off_email_is_bounced_back_before_approval():
+    from app.graph import tool_call_problem
+
+    def call(body):
+        return {"name": "send_email", "args": {"to": "a@b.c", "subject": "s", "body": body}, "id": "x"}
+
+    long = "Hi,\n\n" + "LangGraph does many things well. " * 25
+    assert tool_call_problem(call(long + "- Agentic RAG ("))
+    assert tool_call_problem(call(long + "self-correction,讓"))
+    assert tool_call_problem(call(long + "and multi agent workflows where"))
+    assert tool_call_problem(call(""))
+    assert tool_call_problem(call(long + "\n\nBest regards,\nYour AI Team")) is None
+    assert tool_call_problem(call("Hi, here it is. Thanks!")) is None
+    assert tool_call_problem({"name": "calculator", "args": {"expression": "1+"}, "id": "y"}) is None
+
+
+def test_memories_are_not_duplicated():
+    from app import vector_memory
+
+    task = "Past task: Email a summary of Dedupe Widgets to x@example.com"
+    vector_memory.remember(task + "\nOutcome: first", kind="run_summary", run_id="r1")
+    vector_memory.remember(task + "\nOutcome: second", kind="run_summary", run_id="r2")
+    vector_memory.remember("Dedupe Widgets are blue.", kind="fact")
+    vector_memory.remember("Dedupe Widgets are blue.", kind="fact")
+    stored = [m for m in vector_memory.list_memories(10000) if "Dedupe Widgets" in m["text"]]
+    assert len(stored) == 2 and any("second" in m["text"] for m in stored)
+    # recall also collapses copies stored before de-duplication existed
+    vector_memory._collection().add(ids=["legacy1", "legacy2"], documents=[task + "\nOutcome: old"] * 2,
+                                    metadatas=[{"kind": "run_summary", "created_at": "2026-01-01T00:00:00+00:00"}] * 2)
+    hits = vector_memory.recall("Email a summary of Dedupe Widgets", k=5, max_distance=2.0)
+    assert sum(h["text"].startswith(task) for h in hits) == 1

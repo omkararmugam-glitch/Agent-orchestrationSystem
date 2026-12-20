@@ -67,3 +67,39 @@ def test_ui_trace_parser_reads_real_run_events():
     assert tr.path[0] == "recall" and tr.path[-1] == "finish"
     dot = flow_dot(tr.path, active=False)
     assert dot.startswith("digraph") and "supervisor -> critic" in dot
+
+
+
+def test_new_request_supersedes_an_open_one_for_the_same_run():
+    from app.db import Escalation, Run, SessionLocal
+
+    with SessionLocal.begin() as s:
+        r = Run(task="t", status="waiting_human")
+        s.add(r)
+        s.flush()
+        rid = r.id
+        s.add(Escalation(run_id=rid, kind="question", payload={"kind": "question", "question": "old?"}))
+    from app import runner
+
+    class Snap:
+        interrupts = [type("I", (), {"value": {"kind": "question", "question": "new?"}})()]
+        values = {}
+
+    class G:
+        def stream(self, *a, **k):
+            return iter(())
+
+        def get_state(self, *a, **k):
+            return Snap()
+
+    import pytest
+    mp = pytest.MonkeyPatch()
+    mp.setattr(runner, "get_graph", lambda: G())
+    try:
+        assert runner._drive(rid, {}) == "waiting_human"
+    finally:
+        mp.undo()
+    with SessionLocal() as s:
+        rows = s.query(Escalation).filter_by(run_id=rid).all()
+    assert sorted(e.status for e in rows) == ["pending", "superseded"]
+    assert [e.payload["question"] for e in rows if e.status == "pending"] == ["new?"]

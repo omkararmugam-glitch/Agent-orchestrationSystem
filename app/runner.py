@@ -8,6 +8,7 @@ import traceback
 
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
+from sqlalchemy import select
 
 from app.checkpoint import get_graph
 from app.db import Escalation, Run, SessionLocal, add_event, set_run
@@ -61,6 +62,11 @@ def _drive(run_id: str, graph_input) -> str:
         if snap.interrupts:
             payload = snap.interrupts[0].value
             with SessionLocal.begin() as s:
+                # A run waits on one thing at a time: close any older open request so the inbox never
+                # shows two drafts for the same run.
+                for old in s.scalars(select(Escalation).where(Escalation.run_id == run_id,
+                                                              Escalation.status == "pending")):
+                    old.status, old.response = "superseded", {"note": "replaced by a newer request"}
                 s.add(Escalation(run_id=run_id, kind=payload.get("kind", "question"), payload=payload))
             add_event(run_id, "escalation", f"Waiting for a human: {json.dumps(payload)[:800]}")
             set_run(run_id, status="waiting_human")
