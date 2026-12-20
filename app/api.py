@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from app import vector_memory
 from app.agents import WORKERS
 from app.config import settings
-from app.db import Escalation, OutboxEmail, Run, SessionLocal, init_db
+from app.db import Escalation, ModelCall, OutboxEmail, Run, SessionLocal, init_db
 from app.worker import resume_agents, run_agents
 
 app = FastAPI(title="Agent Orchestration System", version="1.1")
@@ -57,13 +57,23 @@ def _model_label(provider: str, role: str) -> str:
     return provider or "-"
 
 
+def _pool_size() -> str:
+    from app import llm
+
+    try:
+        n = len(dict.fromkeys(llm.candidates("supervisor") + llm.candidates("researcher")))
+    except ValueError:
+        return "invalid"
+    return f"{n} free model{'s' if n != 1 else ''}"
+
+
 @app.get("/system")
 def system():
     """Read-only view of how the team is configured, for the dashboard."""
     return {
         "models": {"supervisor": _model_label(settings.supervisor_provider, "supervisor"),
                    "workers": _model_label(settings.worker_provider, "researcher"),
-                   "fallback": settings.fallback_provider or "none"},
+                   "fallback": _pool_size()},
         "features": {"planner": settings.planning_enabled, "critic": settings.critic_enabled,
                      "reflection": settings.reflection_enabled, "json_mode": settings.json_mode},
         "limits": {"max_supervisor_steps": settings.max_supervisor_steps, "max_revisions": settings.max_revisions,
@@ -77,6 +87,49 @@ def system():
         "vector_store": f"chroma ({settings.chroma_host})" if settings.chroma_host else "chroma (embedded)",
         "embeddings": f"ollama · {settings.ollama_embed_model}" if settings.ollama_embed_model else "hash (built-in)",
     }
+
+
+def _model_usage(run_id: str | None = None, since=None) -> dict[str, dict]:
+    q = select(ModelCall.model, ModelCall.ok, func.count()).group_by(ModelCall.model, ModelCall.ok)
+    if run_id:
+        q = q.where(ModelCall.run_id == run_id)
+    if since:
+        q = q.where(ModelCall.created_at >= since)
+    out: dict[str, dict] = {}
+    with SessionLocal() as s:
+        for name, ok, n in s.execute(q).all():
+            d = out.setdefault(name, {"calls": 0, "errors": 0})
+            d["calls" if ok else "errors"] += n
+    return out
+
+
+@app.get("/models")
+def models():
+    """The free model pool per role group, with today's usage and any quota that is running out."""
+    from app import llm
+
+    since = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    usage = _model_usage(since=since)
+    blocked = llm.blocked_models()
+    with SessionLocal() as s:
+        last_ok = s.scalars(select(ModelCall).where(ModelCall.ok.is_(True)).order_by(ModelCall.id.desc()).limit(1)).first()
+        last_err = {m.model: m.error for m in s.scalars(
+            select(ModelCall).where(ModelCall.ok.is_(False)).order_by(ModelCall.id.desc()).limit(50))}
+    pool: dict[str, dict] = {}
+    for group, role in (("strong", "supervisor"), ("workers", "researcher")):
+        try:
+            cands = llm.candidates(role)
+        except ValueError as e:
+            raise HTTPException(500, str(e))
+        for provider, model in cands:
+            name = llm.label(provider, model)
+            row = pool.setdefault(name, {"model": name, "provider": provider, "roles": [], **usage.get(name, {"calls": 0, "errors": 0}),
+                                         "blocked_until": blocked[name].isoformat() if name in blocked else None,
+                                         "last_error": (last_err.get(name) or "")[:300] or None})
+            row["roles"].append(group)
+    return {"pool": list(pool.values()), "in_use": last_ok.model if last_ok else None,
+            "in_use_at": last_ok.created_at.isoformat() if last_ok else None,
+            "blocked": len([p for p in pool.values() if p["blocked_until"]]), "total": len(pool)}
 
 
 @app.get("/stats")
@@ -117,7 +170,9 @@ def get_run(run_id: str):
         run = s.get(Run, run_id)
         if not run:
             raise HTTPException(404, "run not found")
-        return run.to_dict(full=True)
+        d = run.to_dict(full=True)
+    d["models"] = _model_usage(run_id=run_id)
+    return d
 
 
 @app.post("/runs/{run_id}/rerun")

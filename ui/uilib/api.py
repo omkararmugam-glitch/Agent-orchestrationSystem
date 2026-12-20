@@ -119,5 +119,13 @@ def system_info() -> dict | None:
         return None
 
 
+@st.cache_data(ttl=10, show_spinner=False)
+def models_info() -> dict | None:
+    try:
+        return get("/models")
+    except ApiError:
+        return None
+
+
 def where() -> str:
     return "built into this app" if mode() == "embedded" else API

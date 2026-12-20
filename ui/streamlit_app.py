@@ -46,7 +46,12 @@ with st.sidebar:
                         "backend</span>", unsafe_allow_html=True)
         else:
             st.markdown(f"🟢 **Backend online**  \n<span class='muted'>{api.API}</span>", unsafe_allow_html=True)
-        st.caption(f"Supervisor: {models.get('supervisor', '?')}  \nWorkers: {models.get('workers', '?')}")
+        pool = api.models_info() or {}
+        in_use = pool.get("in_use") or models.get("supervisor", "?")
+        st.caption(f"Model in use: **{in_use}**  \nFree model pool: {pool.get('total', '?')} models")
+        if pool.get("blocked"):
+            st.warning(f"{pool['blocked']} of {pool['total']} free models hit their quota and are resting. "
+                       "The team uses the others.", icon="⏳")
         if pending:
             st.warning(f"{pending} run{'s' if pending != 1 else ''} waiting for you", icon="🙋")
     else:

@@ -78,6 +78,18 @@ def ago(iso: str | None) -> str:
     return t.strftime("%d %b %Y")
 
 
+def ago_future(iso: str | None) -> str:
+    t = parse_time(iso)
+    if not t:
+        return ""
+    s = int((t - datetime.now(timezone.utc)).total_seconds())
+    if s <= 60:
+        return "in under a minute"
+    if s < 3600:
+        return f"in {s // 60} min"
+    return f"in {s // 3600} h {s % 3600 // 60:02d} min"
+
+
 def duration(start: str | None, end: str | None) -> str:
     a, b = parse_time(start), parse_time(end)
     if not a or not b:

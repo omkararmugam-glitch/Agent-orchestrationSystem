@@ -29,9 +29,9 @@ from langgraph.types import interrupt
 from app import vector_memory
 from app.agents import WORKERS
 from app.config import settings
-from app.llm import get_chat_model, get_fallback_models
+from app.llm import build_chain
 
-MAX_TOOL_ROUNDS = 6
+MAX_TOOL_ROUNDS = 4  # each round is one request against a free quota
 
 
 class State(TypedDict, total=False):
@@ -93,11 +93,8 @@ def _prepare(model, tools=None, json_mode: bool = False):
 
 
 def _model(role: str, tools=None, json_mode: bool = False):
-    model = _prepare(get_chat_model(role), tools, json_mode)
-    fbs = get_fallback_models(role)
-    if fbs:
-        model = model.with_fallbacks([_prepare(fb, tools, json_mode) for fb in fbs])
-    return model
+    """The role's model, falling back across every free model and provider (see app/llm.py)."""
+    return build_chain(role, lambda m: _prepare(m, tools, json_mode))
 
 
 _DECODER = json.JSONDecoder()
@@ -404,6 +401,21 @@ def tool_allowed(tool_name: str, task: str) -> bool:
     return True
 
 
+OLD_TOOL_RESULT_CHARS = 800
+
+
+def compact_scratch(scratch: list) -> list:
+    """Shorten all but the latest tool result. Free tiers cap tokens per minute (Groq: 8K), so a
+    research loop that re-sends every fetched page soon becomes a request too large to ever succeed."""
+    last_tool = max((i for i, m in enumerate(scratch) if isinstance(m, ToolMessage)), default=-1)
+    out = []
+    for i, m in enumerate(scratch):
+        if isinstance(m, ToolMessage) and i != last_tool and len(str(m.content)) > OLD_TOOL_RESULT_CHARS:
+            m = m.model_copy(update={"content": str(m.content)[:OLD_TOOL_RESULT_CHARS] + " …[shortened]"})
+        out.append(m)
+    return out
+
+
 def flatten_scratch(scratch: list) -> list:
     """The tool loop as one plain-text message. Used when tools are no longer offered: hosted APIs
     (e.g. Groq) reject a request that has tool calls in its history but no tools, and models that still
@@ -413,7 +425,7 @@ def flatten_scratch(scratch: list) -> list:
         if isinstance(m, AIMessage) and m.tool_calls:
             lines += [f"- called {c['name']}({json.dumps(c['args'])[:300]})" for c in m.tool_calls]
         elif isinstance(m, ToolMessage):
-            lines.append(f"  result: {str(m.content)[:1500]}")
+            lines.append(f"  result: {str(m.content)[:1000]}")
         elif str(m.content).strip():
             lines.append(str(m.content)[:1500])
     if not lines:
@@ -437,7 +449,7 @@ def make_worker_node(name: str):
         try:
             # Tools stay bound even after the round limit: hosted APIs (Groq) reject a reply that calls a tool
             # when none are offered, and reasoning models (gpt-oss) sometimes call one anyway.
-            reply = _model(name, allowed or None).invoke([system, context, *scratch])
+            reply = _model(name, allowed or None).invoke([system, context, *compact_scratch(scratch)])
             if getattr(reply, "tool_calls", None) and rounds < MAX_TOOL_ROUNDS:
                 return {"scratch": [reply]}
             text = _clean_worker_output(text_of(reply))
