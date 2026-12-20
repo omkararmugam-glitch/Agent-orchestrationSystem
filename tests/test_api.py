@@ -30,3 +30,40 @@ def test_api_full_escalation_flow():
     # second resolve is rejected
     assert client.post(f"/escalations/{pending[0]['id']}/resolve", json={"answer": "x"}).status_code == 409
     assert any("Past task" in m["text"] for m in client.get("/memories").json())
+
+
+def test_dashboard_endpoints_and_run_management():
+    info = client.get("/system").json()
+    assert {w["name"] for w in info["workers"]} == {"researcher", "analyst", "writer"}
+    assert "send_email" in info["sensitive_tools"] and "planner" in info["features"]
+
+    run = client.post("/runs", json={"task": "What is 6 * 7?"}).json()
+    _wait(run["id"], "completed")
+    stats = client.get("/stats").json()
+    assert stats["runs"].get("completed", 0) >= 1 and stats["runs_total"] >= 1
+    assert stats["memories_total"] >= 1
+
+    again = client.post(f"/runs/{run['id']}/rerun").json()
+    assert again["id"] != run["id"] and again["task"] == run["task"]
+    _wait(again["id"], "completed")
+
+    assert client.delete(f"/runs/{run['id']}").status_code == 200
+    assert client.get(f"/runs/{run['id']}").status_code == 404
+    assert client.delete("/runs/nope").status_code == 404
+
+
+def test_ui_trace_parser_reads_real_run_events():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ui"))
+    from uilib.ui import flow_dot, parse_events
+
+    run = client.post("/runs", json={"task": "What is 15% of 2400?"}).json()
+    full = _wait(run["id"], "completed")
+    tr = parse_events(full["events"])
+    assert tr.plan and tr.decisions and tr.verdicts
+    assert tr.decisions[-1]["next"] == "FINISH"
+    assert tr.path[0] == "recall" and tr.path[-1] == "finish"
+    dot = flow_dot(tr.path, active=False)
+    assert dot.startswith("digraph") and "supervisor -> critic" in dot
