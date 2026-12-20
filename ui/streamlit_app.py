@@ -14,8 +14,9 @@ inject_css()
 try:
     stats = api.get("/stats")
     online = True
-except api.ApiError:
+except Exception as e:  # noqa: BLE001
     stats, online = {}, False
+    st.session_state["backend_error"] = f"{type(e).__name__}: {e}"
 pending = stats.get("pending_escalations", 0)
 st.session_state["backend_online"] = online
 
@@ -40,7 +41,11 @@ with st.sidebar:
     if online:
         info = api.system_info() or {}
         models = info.get("models", {})
-        st.markdown(f"🟢 **Backend online**  \n<span class='muted'>{api.API}</span>", unsafe_allow_html=True)
+        if api.mode() == "embedded":
+            st.markdown("🟢 **Agents running in this app**  \n<span class='muted'>built-in mode, no separate "
+                        "backend</span>", unsafe_allow_html=True)
+        else:
+            st.markdown(f"🟢 **Backend online**  \n<span class='muted'>{api.API}</span>", unsafe_allow_html=True)
         st.caption(f"Supervisor: {models.get('supervisor', '?')}  \nWorkers: {models.get('workers', '?')}")
         if pending:
             st.warning(f"{pending} run{'s' if pending != 1 else ''} waiting for you", icon="🙋")
@@ -50,8 +55,8 @@ with st.sidebar:
     st.caption("Free models only: Groq, Cerebras, Gemini, OpenRouter :free, Ollama.")
 
 if not online and nav.title not in ("System",):
-    st.error(f"Can't reach the backend at **{api.API}**. Start it with `uvicorn app.api:app --port 8080`, "
-             "or set `API_URL`.", icon="🔌")
+    st.error(f"The agent backend failed to start: {st.session_state.get('backend_error', 'unknown error')}",
+             icon="🔌")
     if st.button("Retry", icon="🔄"):
         st.rerun()
     st.stop()

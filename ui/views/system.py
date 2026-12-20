@@ -3,10 +3,11 @@ import streamlit as st
 from uilib import api
 from uilib.ui import AGENTS, chips, hero
 
-hero("System", "How the team is configured. Change these in your .env file and restart the backend.")
+hero("System", "How the team is configured. Change these in .env (or in Streamlit secrets on Streamlit Cloud) "
+     "and restart.")
 
 if not st.session_state.get("backend_online"):
-    st.error(f"The backend at {api.API} is offline.", icon="🔌")
+    st.error(f"The agent backend is not available: {st.session_state.get('backend_error', '')}", icon="🔌")
     st.markdown("""
 **Start it locally**
 ```bash
@@ -26,8 +27,9 @@ c[0].metric("Supervisor, planner, critic", m.get("supervisor", "?"))
 c[1].metric("Workers", m.get("workers", "?"))
 c[2].metric("Fallback chain", m.get("fallback", "none"))
 if "offline" in (m.get("supervisor", "") + m.get("workers", "")):
-    st.info("You're on the **offline** rule-based model (no AI). For real answers, set a free provider such "
-            "as Groq (`GROQ_API_KEY`, free at console.groq.com) or a local Ollama model.", icon="💡")
+    st.info("You're on the **offline** rule-based model (no AI). For real answers, get a free key at "
+            "https://console.groq.com/keys and add `GROQ_API_KEY = \"...\"` to your `.env`, or on Streamlit "
+            "Cloud to **App settings → Secrets**, then restart the app.", icon="💡")
 
 left, right = st.columns(2, gap="large")
 with left:
@@ -38,7 +40,8 @@ with left:
     for k, v in info.get("limits", {}).items():
         st.markdown(f"- {k.replace('_', ' ')}: **{v}**")
     st.markdown("#### 🏗️ Infrastructure")
-    st.markdown(f"- Queue: **{info.get('queue')}**\n- Database: **{info.get('db')}**\n"
+    st.markdown(f"- Mode: **{'built-in (agents run inside this Streamlit app)' if api.mode() == 'embedded' else 'separate API at ' + api.API}**\n"
+                f"- Queue: **{info.get('queue')}**\n- Database: **{info.get('db')}**\n"
                 f"- Vector store: **{info.get('vector_store')}**\n- Embeddings: **{info.get('embeddings')}**")
 with right:
     st.markdown("#### 🛡️ Guardrails")

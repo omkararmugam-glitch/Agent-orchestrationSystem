@@ -74,6 +74,22 @@ The Streamlit app (`ui/`) has seven pages:
 
 The theme is in `.streamlit/config.toml`. The UI only talks to the API (`API_URL`), so it can run on another machine.
 
+## Deploy free on Streamlit Community Cloud
+
+No server needed: when the Streamlit app can't reach a backend, it runs the agents **inside the app** (built-in mode: background threads, SQLite, embedded ChromaDB).
+
+1. Merge the latest code into `main` (or pick this branch when you deploy).
+2. On https://share.streamlit.io click **Create app**, then choose this repository and the branch.
+3. **Main file path:** `ui/streamlit_app.py`. Streamlit installs `ui/requirements.txt` next to it, a smaller list without Postgres, Redis or uvicorn.
+4. Under **Advanced settings → Secrets**, paste:
+   ```toml
+   GROQ_API_KEY = "gsk_..."   # free, no credit card: https://console.groq.com/keys
+   ```
+   With only this key, every role uses Groq. Without it, the app uses the offline rule-based model. See `.streamlit/secrets.toml.example` for the optional settings, such as extra free providers and a fallback chain.
+5. Click **Deploy**. To change secrets later, open **App settings → Secrets**. The app restarts by itself.
+
+Notes: in built-in mode, data lives in the app's temporary disk. It is wiped when Streamlit Cloud restarts or puts the app to sleep, so runs and memories don't last forever. Run `docker compose` for durable Postgres and Chroma storage. Set `API_URL` in secrets to use a separate backend instead, and set `EMBEDDED = "true"` to force built-in mode.
+
 ## Free AI setup
 
 Pick one or both (set `SUPERVISOR_PROVIDER`, `WORKER_PROVIDER`, `FALLBACK_PROVIDER` in `.env`):

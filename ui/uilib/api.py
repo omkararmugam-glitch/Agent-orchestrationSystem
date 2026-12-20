@@ -1,23 +1,86 @@
-"""Thin HTTP client for the FastAPI backend, with short-lived caching for read calls."""
+"""Client for the agent backend.
+
+Two modes, picked once per server process:
+  * remote   - talk to the FastAPI backend at API_URL over HTTP (docker compose, local dev).
+  * embedded - no backend reachable (e.g. Streamlit Community Cloud): load the same FastAPI app
+               inside this Streamlit process and call it in memory. Runs execute in background
+               threads, storage is SQLite + embedded ChromaDB. Set EMBEDDED=true to force it.
+"""
 from __future__ import annotations
 
 import os
+import sys
+import tempfile
+from pathlib import Path
 
 import httpx
 import streamlit as st
 
-API = os.getenv("API_URL", "http://localhost:8080").rstrip("/")
+ROOT = Path(__file__).resolve().parents[2]  # repo root (holds the `app` package)
+
+
+def _secrets_to_env() -> None:
+    """Copy Streamlit secrets (top-level strings) into env vars so app.config sees them."""
+    try:
+        items = dict(st.secrets)
+    except Exception:  # noqa: BLE001  (no secrets file)
+        return
+    for k, v in items.items():
+        if isinstance(v, (str, int, float, bool)) and not os.environ.get(k):
+            os.environ[k] = str(v).lower() if isinstance(v, bool) else str(v)
+
+
+_secrets_to_env()
+API = (os.getenv("API_URL") or "http://localhost:8080").rstrip("/")
 
 
 class ApiError(RuntimeError):
     pass
 
 
+def _prepare_embedded_env() -> None:
+    os.environ.setdefault("DATA_DIR", str(Path(tempfile.gettempdir()) / "agent-orchestration"))
+    # A free Groq key alone is enough: use it for every role unless providers were set explicitly.
+    for role in ("SUPERVISOR_PROVIDER", "WORKER_PROVIDER"):
+        if not os.environ.get(role):
+            os.environ[role] = "groq" if os.environ.get("GROQ_API_KEY") else "offline"
+    for var in ("DATABASE_URL", "REDIS_URL", "CHROMA_HOST"):  # no external services in this mode
+        os.environ[var] = ""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+
+
+@st.cache_resource(show_spinner="Starting the agent team…")
+def _backend() -> dict:
+    force = os.getenv("EMBEDDED", "").lower() in ("1", "true", "yes")
+    if not force:
+        try:
+            if httpx.get(API + "/health", timeout=2).json().get("ok"):
+                return {"mode": "remote", "client": None}
+        except Exception:  # noqa: BLE001
+            pass
+    _prepare_embedded_env()
+    from fastapi.testclient import TestClient
+
+    from app.api import app as fastapi_app
+
+    return {"mode": "embedded", "client": TestClient(fastapi_app)}
+
+
+def mode() -> str:
+    return _backend()["mode"]
+
+
 def _request(method: str, path: str, **kw):
+    be = _backend()
     try:
-        r = httpx.request(method, API + path, timeout=30, **kw)
+        if be["mode"] == "embedded":
+            r = be["client"].request(method, path, **kw)
+        else:
+            r = httpx.request(method, API + path, timeout=30, **kw)
     except httpx.HTTPError as e:
-        raise ApiError(f"Cannot reach the backend at {API} ({type(e).__name__}). Is `uvicorn app.api:app` running?") from e
+        raise ApiError(f"Cannot reach the backend at {API} ({type(e).__name__}). "
+                       "Restart the app to switch to the built-in mode.") from e
     if r.status_code >= 400:
         try:
             detail = r.json().get("detail", r.text)
@@ -56,8 +119,5 @@ def system_info() -> dict | None:
         return None
 
 
-def backend_up() -> bool:
-    try:
-        return bool(get("/health").get("ok"))
-    except ApiError:
-        return False
+def where() -> str:
+    return "built into this app" if mode() == "embedded" else API
