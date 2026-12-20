@@ -76,7 +76,11 @@ def _render(run: dict, key: str) -> None:
     m[2].metric("Tool calls", tr.tool_calls)
     revs = sum(not v["pass"] for v in tr.verdicts)
     m[3].metric("Critic reviews", len(tr.verdicts), delta=f"{revs} sent back" if revs else None, delta_color="off")
-    m[4].metric("Human inputs", tr.human_turns)
+    answered = [e for e in run.get("escalations", []) if e.get("status") == "resolved"]
+    approvals = sum(1 for e in answered if e.get("kind") == "tool_approval")
+    m[4].metric("Human inputs", len(answered) or tr.human_turns,
+                help="Answers and tool approvals you gave this run" + (f" ({approvals} approval"
+                                                                        f"{'s' if approvals != 1 else ''})" if approvals else ""))
 
     t_ans, t_flow, t_time, t_review, t_raw = st.tabs(
         ["✨ Answer", "🕸️ Agent flow", "🧵 Timeline", "🗺️ Plan & review", "🧾 Raw"])

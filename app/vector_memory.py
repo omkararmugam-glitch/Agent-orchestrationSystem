@@ -69,10 +69,27 @@ def _collection():
                                            metadata={"hnsw:space": "cosine"})
 
 
+def _key(text: str) -> str:
+    """Identity of a memory for de-duplication: for run summaries the task line, else the whole text."""
+    first = text.split("\n", 1)[0] if text.startswith("Past task:") else text
+    return hashlib.md5(" ".join(_TOKEN.findall(first.lower())).encode()).hexdigest()
+
+
 def remember(text: str, kind: str = "fact", run_id: str | None = None) -> str:
+    """Store a memory. The same fact, or a newer summary of the same task, replaces the older copy
+    instead of piling up duplicates that crowd out other memories at recall time."""
+    col = _collection()
+    key = _key(text)
+    try:
+        old = col.get(where={"$and": [{"key": key}, {"kind": kind}]})
+        if old["ids"]:
+            col.delete(ids=old["ids"])
+    except Exception:  # noqa: BLE001  (best effort)
+        pass
     mem_id = uuid.uuid4().hex[:12]
-    _collection().add(ids=[mem_id], documents=[text],
-                      metadatas=[{"kind": kind, "run_id": run_id or "", "created_at": datetime.now(timezone.utc).isoformat()}])
+    col.add(ids=[mem_id], documents=[text],
+            metadatas=[{"kind": kind, "run_id": run_id or "", "key": key,
+                        "created_at": datetime.now(timezone.utc).isoformat()}])
     return mem_id
 
 
@@ -125,7 +142,13 @@ def recall(query: str, k: int = 4, max_distance: float = 0.85, kinds: set[str] |
         cands.append({"id": i, "text": doc, "distance": round(dist, 3), **meta,
                       "score": round(score(dist, meta, now), 3)})
     cands.sort(key=lambda c: c["score"], reverse=True)
-    top = cands[:k]
+    seen, unique = set(), []
+    for c in cands:  # older copies stored before de-duplication existed
+        key = c.get("key") or _key(c["text"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+    top = unique[:k]
     if top:  # refresh "last accessed" so frequently useful memories stay fresh
         stamp = now.isoformat()
         try:
