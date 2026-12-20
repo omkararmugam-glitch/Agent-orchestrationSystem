@@ -16,6 +16,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 SENSITIVE_WORDS = ("refund", "delete", "legal", "contract", "payment", "transfer", "fire ", "terminate")
 MATH = re.compile(r"\d[\d\.\s]*(?:[\+\-\*/\^%]\s*[\d\.\(\)\s]+)+")
+ORDER = re.compile(r"\border\s+#?([A-Z]{0,3}\d{3,})\b", re.I)
 EMAIL = re.compile(r"[\w\.\-+]+@[\w\-]+\.[\w\.]+")
 
 
@@ -55,7 +56,8 @@ class OfflineChatModel(BaseChatModel):
         if MATH.search(task):
             steps.append("Analyst: compute the numbers with the calculator.")
         steps.append("Writer: produce the final deliverable.")
-        return AIMessage(content="\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)))
+        level = "hard" if len(steps) >= 3 else "easy"
+        return AIMessage(content="\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)) + f"\nDIFFICULTY: {level}")
 
     def _critic(self, messages: list[BaseMessage]) -> AIMessage:
         text = messages[-1].content
@@ -79,7 +81,7 @@ class OfflineChatModel(BaseChatModel):
         text = next(m.content for m in reversed(messages) if isinstance(m, HumanMessage))
         task = re.search(r"TASK: (.*?)\n\nTRANSCRIPT:", text, re.S).group(1)
         tr = text.split("TRANSCRIPT:", 1)[1].rsplit("\n\nWhat next?", 1)[0]
-        done = set(re.findall(r"^\[(researcher|analyst|writer)\] ", tr, re.M))
+        done = set(re.findall(r"^\[(researcher|analyst|operations|writer)\] ", tr, re.M))
         human = "[human_operator]" in tr
         low = task.lower()
 
@@ -93,6 +95,9 @@ class OfflineChatModel(BaseChatModel):
             return out(next="FINISH", reason="human declined", final_answer="Stopped: the human operator declined this task.")
         if "researcher" not in done:
             return out(next="researcher", reason="gather context first", instructions=f"Research: {task}")
+        if "refund" in low and ORDER.search(task) and "operations" not in done:
+            return out(next="operations", reason="task acts on an order",
+                       instructions=f"Look up order {ORDER.search(task).group(1)} and do what the task asks.")
         if MATH.search(task) and "analyst" not in done:
             return out(next="analyst", reason="task has calculations", instructions="Compute the numbers in the task.")
         if "writer" not in done:
@@ -112,6 +117,18 @@ class OfflineChatModel(BaseChatModel):
                 return _call("search_memory", query=task)
             return AIMessage(content=f"Research notes for '{task}':\n- Memory lookup: {last_tool}")
 
+        if self.role == "operations":
+            order = ORDER.search(task)
+            if not order:
+                return AIMessage(content="No order id in the task.")
+            calls = [m for m in messages if isinstance(m, AIMessage) and m.tool_calls]
+            if not calls:
+                return _call("lookup_order", order_id=order.group(1))
+            if len(calls) == 1 and "refund" in task.lower() and last_tool and "amount" in last_tool:
+                amount = float(re.search(r"amount ([\d.]+)", last_tool).group(1))
+                return _call("issue_refund", order_id=order.group(1), amount=amount, reason=task[:120])
+            return AIMessage(content=f"Operations result: {last_tool}")
+
         if self.role == "analyst":
             m = MATH.search(task)
             if m and last_tool is None:
@@ -125,7 +142,7 @@ class OfflineChatModel(BaseChatModel):
         if email and "email" in task.lower() and last_tool is None:
             return _call("send_email", to=email.group(0), subject=f"Re: {task[:60]}",
                          body=f"Hello,\n\nHere is the summary you asked for regarding: {task}\n\nBest regards,\nAgent team")
-        findings = re.findall(r"^\[(researcher|analyst)\] (.*?)(?=^\[|\Z)", ctx, re.M | re.S)
+        findings = re.findall(r"^\[(researcher|analyst|operations)\] (.*?)(?=^\[|\Z)", ctx, re.M | re.S)
         body = "\n".join(f"* {who}: {txt.strip()}" for who, txt in findings) or "* (no findings)"
         extra = f"\n\nEmail status: {last_tool}" if last_tool else ""
         return AIMessage(content=f"Final answer for: {task}\n\n{body}{extra}")

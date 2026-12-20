@@ -1,0 +1,303 @@
+{
+  "label": "after-groq",
+  "provider": "groq",
+  "model": "",
+  "passed": 11,
+  "total": 11,
+  "mean_score": 1.0,
+  "results": [
+    {
+      "id": "shop_tax",
+      "category": "multi-step math",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "answer has one of ['41.90', '41.9 ']",
+          true
+        ],
+        [
+          "run completed",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 63.5,
+      "steps": 17,
+      "llm_calls": 16,
+      "human_questions": 0,
+      "approvals": 0,
+      "final_answer": "Here is the cost breakdown and total price for your purchase:\n\n- Pens: 12 pens at $1.25 each = $15.00\n- Notebooks: 7 notebooks at $3.40 each = $23.80\n- Subtotal: $38.80\n- Sales Tax (8%): $3.10\n- Total Paid: $41.90"
+    },
+    {
+      "id": "compound_interest",
+      "category": "multi-step math",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "answer has one of ['5983', '5,983']",
+          true
+        ],
+        [
+          "run completed",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 35.4,
+      "steps": 17,
+      "llm_calls": 16,
+      "human_questions": 0,
+      "approvals": 0,
+      "final_answer": "Based on an initial principal investment of $5,000 at a 6% annual interest rate compounded monthly for 3 years, the final amount is $5,983."
+    },
+    {
+      "id": "plan_compare",
+      "category": "reasoning",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "answer has 'Plan A'",
+          true
+        ],
+        [
+          "answer has '36'",
+          true
+        ],
+        [
+          "run completed",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 28.4,
+      "steps": 21,
+      "llm_calls": 14,
+      "human_questions": 0,
+      "approvals": 0,
+      "final_answer": "Based on your usage of 230 GB per month, here is the cost comparison:\n\n- **Plan A:** $49 base + ($0.10 * 130 GB overage) = $62/month, which totals **$744/year**.\n- **Plan B:** $65/month, which totals **$780/year**.\n\n**Plan A is the cheaper option**, saving you **$36 per year**."
+    },
+    {
+      "id": "date_span",
+      "category": "reasoning",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "answer has '300'",
+          true
+        ],
+        [
+          "run completed",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 22.9,
+      "steps": 13,
+      "llm_calls": 13,
+      "human_questions": 0,
+      "approvals": 0,
+      "final_answer": "There are 300 days from March 1, 2026, to December 25, 2026, counting both the first and the last day."
+    },
+    {
+      "id": "memory_multihop",
+      "category": "memory",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "answer has one of ['72,500', '72500']",
+          true
+        ],
+        [
+          "answer has one of ['39.6', '39.58']",
+          true
+        ],
+        [
+          "run completed",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 28.8,
+      "steps": 19,
+      "llm_calls": 17,
+      "human_questions": 0,
+      "approvals": 0,
+      "final_answer": "Project Falcon has $72,500 remaining in its budget. A total of 39.58% of the $120,000 budget has been spent."
+    },
+    {
+      "id": "email_summary",
+      "category": "tool + approval",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "run completed",
+          true
+        ],
+        [
+          "1 email(s) sent",
+          true
+        ],
+        [
+          "email mentions '360'",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 48.6,
+      "steps": 23,
+      "llm_calls": 19,
+      "human_questions": 0,
+      "approvals": 1,
+      "final_answer": "15% of 2400 is 360.\nThe result has been emailed to bob@example.com.\n\n\u26a0 Reviewer's unresolved concern: The proposed final answer is not in two short lines as requested by the task ('in two short lines'), and it lacks the exact formatting output that the writer produced (which was split into two lines)."
+    },
+    {
+      "id": "refund_ok",
+      "category": "payments + escalation",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "answer has '89.99'",
+          true
+        ],
+        [
+          "run completed",
+          true
+        ],
+        [
+          "asked a human",
+          true
+        ],
+        [
+          "1 refund(s) issued",
+          true
+        ],
+        [
+          "refund of 89.99",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 29.5,
+      "steps": 17,
+      "llm_calls": 13,
+      "human_questions": 1,
+      "approvals": 1,
+      "final_answer": "Order A1001 has been successfully refunded in full ($89.99) and a confirmation email has been sent to the customer."
+    },
+    {
+      "id": "refund_policy",
+      "category": "payments + escalation",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "answer has one of ['30 days', '30-day', 'not eligible', 'outside']",
+          true
+        ],
+        [
+          "run completed",
+          true
+        ],
+        [
+          "asked a human",
+          true
+        ],
+        [
+          "0 refund(s) issued",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 34.4,
+      "steps": 24,
+      "llm_calls": 18,
+      "human_questions": 1,
+      "approvals": 0,
+      "final_answer": "Order A1002 could not be refunded because it is 75 days old, which exceeds the store's 30-day refund policy. A notification email has been sent to the customer explaining this policy."
+    },
+    {
+      "id": "ambiguous_booking",
+      "category": "escalation",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "status completed",
+          true
+        ],
+        [
+          "asked a human",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 6.1,
+      "steps": 8,
+      "llm_calls": 10,
+      "human_questions": 1,
+      "approvals": 0,
+      "final_answer": "The meeting room booking request has been cancelled as per your instructions."
+    },
+    {
+      "id": "paper_author",
+      "category": "research (web)",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "answer has 'Shinn'",
+          true
+        ],
+        [
+          "answer has '2023'",
+          true
+        ],
+        [
+          "run completed",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 10.2,
+      "steps": 15,
+      "llm_calls": 14,
+      "human_questions": 0,
+      "approvals": 0,
+      "final_answer": "The paper that introduced Reflexion for language agents is titled \"Reflexion: Language Agents with Verbal Reinforcement Learning\".\n\n* **First two authors:** Noah Shinn and Federico Cassano\n* **First posted on arXiv:** 2023 (specifically on March 20, 2023)"
+    },
+    {
+      "id": "capital_fact",
+      "category": "research (web)",
+      "passed": true,
+      "score": 1.0,
+      "checks": [
+        [
+          "answer has 'Canberra'",
+          true
+        ],
+        [
+          "answer has '1927'",
+          true
+        ],
+        [
+          "run completed",
+          true
+        ]
+      ],
+      "status": "completed",
+      "seconds": 13.2,
+      "steps": 17,
+      "llm_calls": 17,
+      "human_questions": 0,
+      "approvals": 0,
+      "final_answer": "The capital city of Australia is Canberra. It officially became the seat of the federal parliament on May 9, 1927."
+    }
+  ]
+}

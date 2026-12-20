@@ -34,7 +34,7 @@ def test_api_full_escalation_flow():
 
 def test_dashboard_endpoints_and_run_management():
     info = client.get("/system").json()
-    assert {w["name"] for w in info["workers"]} == {"researcher", "analyst", "writer"}
+    assert {w["name"] for w in info["workers"]} == {"researcher", "analyst", "operations", "writer"}
     assert "send_email" in info["sensitive_tools"] and "planner" in info["features"]
 
     run = client.post("/runs", json={"task": "What is 6 * 7?"}).json()

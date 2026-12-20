@@ -44,8 +44,12 @@ def _prepare_embedded_env() -> None:
     for role in ("SUPERVISOR_PROVIDER", "WORKER_PROVIDER"):
         if not os.environ.get(role):
             os.environ[role] = "groq" if os.environ.get("GROQ_API_KEY") else "offline"
-    for var in ("DATABASE_URL", "REDIS_URL", "CHROMA_HOST"):  # no external services in this mode
+    for var in ("REDIS_URL", "CHROMA_HOST"):  # no queue or Chroma server in this mode
         os.environ[var] = ""
+    # A free hosted Postgres (Neon, Supabase…) in DATABASE_URL keeps runs, paused runs and memories across
+    # Streamlit Cloud restarts. Anything else (or nothing) means SQLite on the app's temporary disk.
+    if not os.environ.get("DATABASE_URL", "").startswith(("postgres://", "postgresql://", "postgresql+psycopg://")):
+        os.environ["DATABASE_URL"] = ""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
 

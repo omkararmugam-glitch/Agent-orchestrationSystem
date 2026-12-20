@@ -82,7 +82,8 @@ def _provider_for(role: str) -> str:
 def _provider_models(provider: str, role: str) -> list[str]:
     """The provider's models for this role, best first: its role model, its other model, then extras."""
     if provider == "ollama":
-        return [settings.ollama_model]
+        strong = settings.ollama_strong_model or settings.ollama_model
+        return list(dict.fromkeys([strong, settings.ollama_model] if role in STRONG_ROLES else [settings.ollama_model]))
     if provider == "offline":
         return ["rules"]
     other = "researcher" if role in STRONG_ROLES else "supervisor"
@@ -191,11 +192,15 @@ def _record(role: str, name: str, ok: bool, error: str | None, config) -> None:
         pass
 
 
-def build_chain(role: str, prepare: Callable[[BaseChatModel], Runnable]) -> Runnable:
+TIER_ROLE = {"strong": "supervisor", "light": "writer"}  # a role that already uses each tier's models
+
+
+def build_chain(role: str, prepare: Callable[[BaseChatModel], Runnable], tier: str | None = None) -> Runnable:
     """The role's model with every other free model as a fallback. Models whose quota ran out are moved
-    to the back (not dropped, in case every model is limited). Each call is recorded for the dashboard."""
+    to the back (not dropped, in case every model is limited). Each call is recorded for the dashboard.
+    `tier` ("strong" | "light") overrides the role's default model tier (difficulty-aware routing)."""
     blocked = blocked_models()
-    cands = candidates(role)
+    cands = candidates(TIER_ROLE.get(tier or "", role))
     cands = [c for c in cands if label(*c) not in blocked] + [c for c in cands if label(*c) in blocked]
     chain = []
     for i, (provider, model) in enumerate(cands):

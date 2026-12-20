@@ -88,7 +88,9 @@ No server needed: when the Streamlit app can't reach a backend, it runs the agen
    With only this key, every role uses Groq. Without it, the app uses the offline rule-based model. See `.streamlit/secrets.toml.example` for the optional settings, such as extra free providers and a fallback chain.
 5. Click **Deploy**. To change secrets later, open **App settings → Secrets**. The app restarts by itself.
 
-Notes: in built-in mode, data lives in the app's temporary disk. It is wiped when Streamlit Cloud restarts or puts the app to sleep, so runs and memories don't last forever. Run `docker compose` for durable Postgres and Chroma storage. Set `API_URL` in secrets to use a separate backend instead, and set `EMBEDDED = "true"` to force built-in mode.
+Notes: in built-in mode, data lives on the app's temporary disk by default, which is wiped when Streamlit Cloud restarts or puts the app to sleep.
+
+**To keep everything across restarts**, create a free Postgres database on [Neon](https://neon.com) (free plan: 1 GB per project) or Supabase, and add its connection string as the `DATABASE_URL` secret. Runs, paused runs waiting for a human, the outbox, refunds and long-term memory then all live in Postgres. Memory uses a `memories` table there (`MEMORY_BACKEND=auto` picks it whenever `DATABASE_URL` is Postgres). Or run `docker compose` for your own Postgres and Chroma. Set `API_URL` in secrets to use a separate backend instead, and set `EMBEDDED = "true"` to force built-in mode.
 
 ## Free AI setup
 
@@ -104,6 +106,8 @@ Pick one or both (set `SUPERVISOR_PROVIDER`, `WORKER_PROVIDER`, `FALLBACK_PROVID
 `openai` / `anthropic` are deliberately rejected by `app/llm.py`.
 
 ## Try these tasks
+* `Order A1001 arrived broken. Refund it in full.` → sign-off question → operations agent looks up the order → you approve `issue_refund` → it shows on the Outbox page's Refunds tab
+* `Refund order A1002 in full.` → refused by the 30-day refund policy before you are even asked to approve
 * `Find 3 recent papers on multi-agent LLM failure modes and summarise them` → researcher uses `arxiv_search`, writer cites them
 * `What is 15% of 2400?` → researcher → analyst (calculator) → writer
 * `Email a summary of LangGraph to me@example.com` → writer asks approval for `send_email`
@@ -120,6 +124,17 @@ Pick one or both (set `SUPERVISOR_PROVIDER`, `WORKER_PROVIDER`, `FALLBACK_PROVID
 | GET | `/outbox` | emails sent after approval (demo stub) |
 | POST/DELETE | `/runs/{id}/rerun`, `/runs/{id}` | start the same task again, delete a finished run |
 | GET | `/system`, `/stats` | configuration and counts for the dashboard |
+
+## Evals: measure every change
+
+`evals/tasks.json` holds 11 harder, multi-step tasks, each scored automatically: multi-step maths, plan comparison, date spans, memory multi-hop, email with approval, refunds (allowed and refused by policy), ambiguous requests, and web research. Human answers to escalations are scripted.
+
+```bash
+python -m evals.run --label groq --provider groq                         # needs GROQ_API_KEY
+python -m evals.run --label local --provider ollama --model qwen2.5:3b   # free, offline
+python -m evals.run --provider offline --skip-web                        # smoke test, no AI
+```
+Each run prints a table and writes `evals/results/<label>.json` (pass/fail per check, seconds, LLM calls, human questions). See RESEARCH.md for before/after scores.
 
 ## Tests
 ```bash

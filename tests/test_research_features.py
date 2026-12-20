@@ -429,7 +429,8 @@ def test_memories_are_not_duplicated():
     stored = [m for m in vector_memory.list_memories(10000) if "Dedupe Widgets" in m["text"]]
     assert len(stored) == 2 and any("second" in m["text"] for m in stored)
     # recall also collapses copies stored before de-duplication existed
-    vector_memory._collection().add(ids=["legacy1", "legacy2"], documents=[task + "\nOutcome: old"] * 2,
-                                    metadatas=[{"kind": "run_summary", "created_at": "2026-01-01T00:00:00+00:00"}] * 2)
+    for legacy in ("legacy1", "legacy2"):
+        vector_memory._store().add(legacy, task + "\nOutcome: old",
+                                   {"kind": "run_summary", "created_at": "2026-01-01T00:00:00+00:00"})
     hits = vector_memory.recall("Email a summary of Dedupe Widgets", k=5, max_distance=2.0)
     assert sum(h["text"].startswith(task) for h in hits) == 1

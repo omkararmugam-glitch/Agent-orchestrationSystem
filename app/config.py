@@ -34,6 +34,11 @@ def _list(name: str, default: str = "") -> list[str]:
     return [x.strip() for x in _env(name, default).split(",") if x.strip() and x.strip().lower() != "none"]
 
 
+def _normalize_db_url(url: str) -> str:
+    """Hosted Postgres providers (Neon, Supabase, Heroku-style) often give postgres:// URLs."""
+    return "postgresql://" + url[len("postgres://"):] if url.startswith("postgres://") else url
+
+
 @dataclass
 class Settings:
     supervisor_provider: str = field(default_factory=lambda: _env("SUPERVISOR_PROVIDER", "offline"))
@@ -65,13 +70,17 @@ class Settings:
 
     ollama_base_url: str = field(default_factory=lambda: _env("OLLAMA_BASE_URL", "http://localhost:11434"))
     ollama_model: str = field(default_factory=lambda: _env("OLLAMA_MODEL", "qwen3:8b"))
+    ollama_strong_model: str = field(default_factory=lambda: _env("OLLAMA_STRONG_MODEL"))  # optional bigger local model for hard steps
     ollama_embed_model: str = field(default_factory=lambda: _env("OLLAMA_EMBED_MODEL"))
 
-    database_url: str = field(default_factory=lambda: _env("DATABASE_URL", f"sqlite:///{DATA_DIR / 'app.db'}"))
+    database_url: str = field(default_factory=lambda: _normalize_db_url(_env("DATABASE_URL", f"sqlite:///{DATA_DIR / 'app.db'}")))
     chroma_host: str = field(default_factory=lambda: _env("CHROMA_HOST"))
     chroma_port: int = field(default_factory=lambda: int(_env("CHROMA_PORT", "8000")))
     chroma_path: str = field(default_factory=lambda: _env("CHROMA_PATH", str(DATA_DIR / "chroma")))
 
+    # Where long-term memory lives: chroma | sql | auto (sql when DATABASE_URL is Postgres and no CHROMA_HOST,
+    # so a free hosted Postgres keeps memories on hosts that wipe local files, like Streamlit Cloud).
+    memory_backend: str = field(default_factory=lambda: _env("MEMORY_BACKEND", "auto").lower())
     redis_url: str = field(default_factory=lambda: _env("REDIS_URL"))
     max_supervisor_steps: int = field(default_factory=lambda: int(_env("MAX_SUPERVISOR_STEPS", "12")))
     # Research-backed reasoning features (see RESEARCH.md)
@@ -83,11 +92,17 @@ class Settings:
         "RISK_KEYWORDS", "refund,payment,transfer,wire,delete,legal,contract,terminate").split(",")
         if k.strip() and k.strip().lower() != "none"])
     max_human_questions: int = field(default_factory=lambda: int(_env("MAX_HUMAN_QUESTIONS", "3")))
+    # Difficulty-aware routing: the planner rates each task easy/hard; hard tasks get the strong model for
+    # analysis and writing, easy ones use the light model for the critic too (saves free quota).
+    routing_enabled: bool = field(default_factory=lambda: _env("ROUTING_ENABLED", "true").lower() == "true")
     json_mode: bool = field(default_factory=lambda: _env("JSON_MODE", "true").lower() == "true")
     transcript_char_budget: int = field(default_factory=lambda: int(_env("TRANSCRIPT_CHAR_BUDGET", "8000")))
     sensitive_tools: set[str] = field(
-        default_factory=lambda: {t.strip() for t in _env("SENSITIVE_TOOLS", "send_email,delete_memory").split(",") if t.strip()}
+        default_factory=lambda: {t.strip() for t in _env("SENSITIVE_TOOLS", "send_email,delete_memory,issue_refund").split(",") if t.strip()} | {"issue_refund"}  # refunds always need approval
     )
+    refund_window_days: int = field(default_factory=lambda: int(_env("REFUND_WINDOW_DAYS", "30")))
+    # Optional free search API with a free tier (no card). Without it, web_search uses DuckDuckGo's HTML page.
+    tavily_api_key: str = field(default_factory=lambda: _env("TAVILY_API_KEY"))
 
     @property
     def uses_postgres(self) -> bool:
