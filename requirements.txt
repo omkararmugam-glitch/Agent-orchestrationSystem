@@ -1,0 +1,20 @@
+# Orchestration
+langgraph>=1.0
+langgraph-checkpoint-postgres>=3.0
+langgraph-checkpoint-sqlite>=3.0
+langchain-core>=1.0
+langchain-openai>=1.0      # used only as an OpenAI-compatible client for FREE endpoints (Groq free tier, local Ollama)
+# Memory
+sqlalchemy>=2.0
+psycopg[binary]>=3.2
+chromadb>=1.0
+# Queue
+celery>=5.4
+redis>=5.0
+# API + UI
+fastapi>=0.115
+uvicorn[standard]>=0.30
+httpx>=0.27
+streamlit>=1.40
+# Tests
+pytest>=8.0

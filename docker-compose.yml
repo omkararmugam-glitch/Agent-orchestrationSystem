@@ -1,0 +1,41 @@
+# Full stack: Postgres + ChromaDB (memory), Redis + Celery (queue), FastAPI, Streamlit.
+# Put your free GROQ_API_KEY in .env (copy .env.example). Uses Ollama on your machine as fallback.
+x-app: &app
+  build: .
+  env_file: .env
+  environment:
+    DATABASE_URL: postgresql://agents:agents@postgres:5432/agents
+    REDIS_URL: redis://redis:6379/0
+    CHROMA_HOST: chroma
+    CHROMA_PORT: "8000"
+    OLLAMA_BASE_URL: ${OLLAMA_BASE_URL_DOCKER:-http://host.docker.internal:11434}
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  depends_on:
+    postgres: {condition: service_healthy}
+    redis: {condition: service_started}
+    chroma: {condition: service_started}
+
+services:
+  postgres:
+    image: postgres:16
+    environment: {POSTGRES_USER: agents, POSTGRES_PASSWORD: agents, POSTGRES_DB: agents}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U agents"], interval: 3s, retries: 20}
+  redis:
+    image: redis:7
+  chroma:
+    image: chromadb/chroma:latest
+    volumes: [chromadata:/data]
+  api:
+    <<: *app
+    ports: ["8080:8080"]
+  worker:
+    <<: *app
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=2
+  ui:
+    <<: *app
+    command: streamlit run ui/streamlit_app.py --server.port 8501 --server.address 0.0.0.0
+    environment: {API_URL: http://api:8080}
+    ports: ["8501:8501"]
+
+volumes: {pgdata: {}, chromadata: {}}

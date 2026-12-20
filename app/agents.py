@@ -1,0 +1,55 @@
+"""Agent roster: who the supervisor can delegate to, their prompts and tools."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from app.tools import ALL_TOOLS
+
+
+@dataclass(frozen=True)
+class WorkerSpec:
+    name: str
+    description: str  # shown to the supervisor
+    system_prompt: str
+    tool_names: tuple[str, ...]
+
+    @property
+    def tools(self):
+        return [ALL_TOOLS[n] for n in self.tool_names]
+
+
+WORKERS: dict[str, WorkerSpec] = {
+    w.name: w
+    for w in [
+        WorkerSpec(
+            name="researcher",
+            description="Finds facts: searches Wikipedia, reads web pages, checks long-term memory.",
+            system_prompt=(
+                "You are the Researcher agent in a multi-agent team. Gather accurate facts for the assignment. "
+                "Check long-term memory first, then use wikipedia_search / fetch_url when needed. "
+                "Save genuinely reusable facts with save_memory. Finish with concise research notes and sources."
+            ),
+            tool_names=("search_memory", "wikipedia_search", "fetch_url", "current_datetime", "save_memory"),
+        ),
+        WorkerSpec(
+            name="analyst",
+            description="Does numbers and reasoning: calculations, comparisons, estimates, step-by-step analysis.",
+            system_prompt=(
+                "You are the Analyst agent in a multi-agent team. Do calculations with the calculator tool "
+                "(never do arithmetic in your head), compare options and reason step by step. "
+                "Finish with a short, clearly structured analysis."
+            ),
+            tool_names=("calculator", "current_datetime", "search_memory"),
+        ),
+        WorkerSpec(
+            name="writer",
+            description="Writes the final deliverable (answer, report, email) and can send emails or manage memory.",
+            system_prompt=(
+                "You are the Writer agent in a multi-agent team. Turn the team's findings into a clear, "
+                "well-formatted final deliverable for the user. Only call send_email if the user asked for an "
+                "email to be sent. Finish with the complete deliverable text."
+            ),
+            tool_names=("search_memory", "save_memory", "send_email", "delete_memory"),
+        ),
+    ]
+}
