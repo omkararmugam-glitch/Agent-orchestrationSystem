@@ -5,26 +5,31 @@ A multi-agent system with **supervisor delegation, tool use, persistent memory a
 | Layer | Tech |
 |---|---|
 | Orchestration | Python + **LangGraph** (supervisor → worker agents, checkpointed graph) |
-| AI (free) | **Groq free tier** (Llama 3.3 70B / 3.1 8B) or **Ollama** (local, offline), with automatic fallback between them. An `offline` rule-based mode runs with no AI at all. |
+| AI (free) | **Groq**, **Cerebras**, **Google AI Studio (Gemini)** or **OpenRouter `:free`** models (GPT-OSS 120B/20B, Llama 3.3 70B, Qwen, Gemini Flash), or **Ollama** (local, offline), with a fallback chain between them. An `offline` rule-based mode runs with no AI at all. |
+| Reasoning | Planner (Plan-and-Solve), critic loop (Self-Refine), Reflexion lessons, Generative-Agents memory ranking. See [RESEARCH.md](RESEARCH.md). |
 | Memory | **PostgreSQL** (runs, timeline, escalations, LangGraph checkpoints) + **ChromaDB** (long-term semantic memory) |
 | Queue | **Redis + Celery** (runs and resumes are background jobs) |
-| Frontend | **Streamlit** dashboard over a **FastAPI** backend |
+| Frontend | Multi-page **Streamlit** app (live run view, agent-flow graph, human inbox, memory explorer) over a **FastAPI** backend |
 
 ## How it works
 
 ```
-             ┌──────── recall  (ChromaDB: memories from earlier runs)
+             ┌──────── recall  (ChromaDB: facts + lessons, ranked by relevance/recency/importance)
              ▼
-       ┌─► supervisor ──► researcher ⇄ tools (wikipedia_search, fetch_url, search/save_memory)
+           planner   (short numbered plan before any work)
+             ▼
+       ┌─► supervisor ──► researcher ⇄ tools (arxiv_search, wikipedia_search, fetch_url, search/save_memory)
        │       │      ──► analyst    ⇄ tools (calculator, current_datetime)
        │       │      ──► writer     ⇄ tools (send_email*, save/delete_memory*)
        │       │      ──► human      ← pauses: supervisor asks the operator a question
-       │       └──────► finish  → saves a run summary to ChromaDB
+       │       └──────► critic  → "revise" sends issues back to the supervisor (max MAX_REVISIONS)
+       │                  └─ "pass" → finish → saves a run summary + a Reflexion lesson to ChromaDB
        └────── every worker reports back to the supervisor
    * sensitive tools pause the run for human approval before they execute
 ```
 
 * **Supervisor delegation** – the supervisor LLM picks exactly one next step (a worker, `human`, or `FINISH`) and writes instructions. It never does the work itself. A step budget (`MAX_SUPERVISOR_STEPS`) escalates to a human instead of looping forever.
+* **Planning and self-critique** – a planner writes a 2–5 step plan first, and a critic checks every proposed final answer before it is accepted. Both use the strongest free model. After each run, a reflector stores a one-sentence *lesson* that similar future runs recall. See [RESEARCH.md](RESEARCH.md) for the papers.
 * **Tool use** – each worker runs its own tool loop with a private scratchpad, and only the result goes back into the shared team transcript.
 * **Persistent memory**
   * *Short-term*: every graph step is checkpointed in Postgres, so a run paused for a human can resume hours later in a **different Celery worker**.
@@ -53,17 +58,53 @@ docker compose up --build
 ```
 Dashboard at http://localhost:8501, API docs at http://localhost:8080/docs.
 
+## Frontend
+
+The Streamlit app (`ui/`) has seven pages:
+
+| Page | What it does |
+|---|---|
+| 🏠 Dashboard | Run counts, a quick-task box, recent runs and the team with each agent's tools |
+| 🚀 Run a task | Example tasks, then a live view of the run that updates every 2 s while the team works |
+| 📜 Runs | Search and filter every run. Each run has tabs: **Answer** (download as .md), **Agent flow** (graph of the path the run took through planner → supervisor → workers → critic), **Timeline** (each agent turn, tool calls and results, filter by agent), **Plan & review** (the plan, every supervisor decision with its reason, critic verdicts, human escalations) and **Raw** JSON. Rerun or delete from here. Deep link: `/runs?run=<id>` |
+| 🙋 Human inbox | Answer questions (or one-click yes/no), approve or reject sensitive tools with an email preview, and see the history |
+| 🧠 Memory | Counts by kind (lessons, facts, run summaries, taught by you), semantic search with relevance scores, add and forget memories |
+| 📤 Outbox | Emails the agents "sent" after approval, linked to their runs |
+| ⚙️ System | Which free model each role uses, reasoning features, limits, guardrails, workers and tools |
+
+The theme is in `.streamlit/config.toml`. The UI only talks to the API (`API_URL`), so it can run on another machine.
+
+## Deploy free on Streamlit Community Cloud
+
+No server needed: when the Streamlit app can't reach a backend, it runs the agents **inside the app** (built-in mode: background threads, SQLite, embedded ChromaDB).
+
+1. Merge the latest code into `main` (or pick this branch when you deploy).
+2. On https://share.streamlit.io click **Create app**, then choose this repository and the branch.
+3. **Main file path:** `ui/streamlit_app.py`. Streamlit installs `ui/requirements.txt` next to it, a smaller list without Postgres, Redis or uvicorn.
+4. Under **Advanced settings → Secrets**, paste:
+   ```toml
+   GROQ_API_KEY = "gsk_..."   # free, no credit card: https://console.groq.com/keys
+   ```
+   With only this key, every role uses Groq. Without it, the app uses the offline rule-based model. See `.streamlit/secrets.toml.example` for the optional settings, such as extra free providers and a fallback chain.
+5. Click **Deploy**. To change secrets later, open **App settings → Secrets**. The app restarts by itself.
+
+Notes: in built-in mode, data lives in the app's temporary disk. It is wiped when Streamlit Cloud restarts or puts the app to sleep, so runs and memories don't last forever. Run `docker compose` for durable Postgres and Chroma storage. Set `API_URL` in secrets to use a separate backend instead, and set `EMBEDDED = "true"` to force built-in mode.
+
 ## Free AI setup
 
 Pick one or both (set `SUPERVISOR_PROVIDER`, `WORKER_PROVIDER`, `FALLBACK_PROVIDER` in `.env`):
 
-* **Groq (free cloud, fastest)**: create a key at https://console.groq.com/keys (no credit card) and set `GROQ_API_KEY`. The free tier is rate-limited. With `FALLBACK_PROVIDER=ollama`, requests fall back to your local model when you hit the limit.
-* **Ollama (free, local, private)**: install from https://ollama.com, then `ollama pull qwen2.5:7b`. Set providers to `ollama`. You need a model that supports tool calling (qwen2.5, llama3.1, mistral-nemo…).
+* **Groq (free cloud, fastest)**: create a key at https://console.groq.com/keys (no credit card) and set `GROQ_API_KEY`. The defaults are `openai/gpt-oss-120b` for the supervisor and `openai/gpt-oss-20b` for workers.
+* **Cerebras / Gemini / OpenRouter (free cloud)**: set `CEREBRAS_API_KEY`, `GEMINI_API_KEY` or `OPENROUTER_API_KEY`. OpenRouter only accepts `:free` model ids. Using two providers, e.g. `SUPERVISOR_PROVIDER=groq` and `WORKER_PROVIDER=cerebras`, doubles your free quota.
+* **Free model pool (runs all day)**: every free model you have a key for joins one pool: the configured provider's models first (Groq: gpt-oss-120b, gpt-oss-20b, then `GROQ_EXTRA_MODELS`), then `FALLBACK_PROVIDER`, then any other free provider with a key. When a model hits its quota (HTTP 429), the team moves to the next one and skips the tired model until its quota resets. Short per-minute limits are waited out. Groq's free tier gives about 100 requests a day per model, and a run takes 10 to 30. Each extra free key (Cerebras, Gemini, OpenRouter) adds more runs per day. The **System** page shows the pool, calls today and which models are resting, and each run lists the models it used.
+* **Fallback chain**: `FALLBACK_PROVIDER=cerebras,gemini,ollama` tries each in order when the primary errors or hits a rate limit.
+* **Ollama (free, local, private)**: install from https://ollama.com, then `ollama pull qwen3:8b`. Set providers to `ollama`. You need a model that supports tool calling (qwen3, qwen2.5, llama3.1…). `<think>` blocks from reasoning models are stripped automatically.
 * **offline**: no AI. A rule-based stand-in that shows the full flow (delegation, memory, escalations). It's used by the tests.
 
 `openai` / `anthropic` are deliberately rejected by `app/llm.py`.
 
 ## Try these tasks
+* `Find 3 recent papers on multi-agent LLM failure modes and summarise them` → researcher uses `arxiv_search`, writer cites them
 * `What is 15% of 2400?` → researcher → analyst (calculator) → writer
 * `Email a summary of LangGraph to me@example.com` → writer asks approval for `send_email`
 * `Issue a refund for order 991` → supervisor escalates with a question
@@ -77,20 +118,22 @@ Pick one or both (set `SUPERVISOR_PROVIDER`, `WORKER_PROVIDER`, `FALLBACK_PROVID
 | POST | `/escalations/{id}/resolve` | `{"answer": "..."}` or `{"approved": true, "note": ""}` |
 | GET/POST/DELETE | `/memories` | browse, search (`?q=`), add or delete long-term memory |
 | GET | `/outbox` | emails sent after approval (demo stub) |
+| POST/DELETE | `/runs/{id}/rerun`, `/runs/{id}` | start the same task again, delete a finished run |
+| GET | `/system`, `/stats` | configuration and counts for the dashboard |
 
 ## Tests
 ```bash
 pytest -q
 ```
-End-to-end tests run on the free offline model: delegation, memory recall across runs, question escalation (approve and decline), tool approval and rejection, the API flow, and a check that paid providers are refused.
+End-to-end tests run on the free offline model: delegation, memory recall across runs, question escalation (approve and decline), tool approval and rejection, the API flow, and a check that paid providers are refused. `tests/test_research_features.py` covers the planner, the bounded critic loop, Reflexion lessons, memory re-ranking, transcript compaction, the OpenRouter `:free` guard and the arXiv parser.
 
 ## Project layout
 ```
 app/
-  graph.py        LangGraph supervisor/worker graph, interrupts
+  graph.py        LangGraph graph: planner, supervisor, workers, critic, interrupts
   agents.py       worker roster, prompts, tool sets
   tools.py        calculator, wikipedia_search, fetch_url, memory, send_email…
-  llm.py          free-provider factory (groq / ollama / offline) + fallback
+  llm.py          free-provider factory (groq / cerebras / gemini / openrouter / ollama / offline) + fallback chain
   offline_llm.py  rule-based model for demos and tests
   vector_memory.py ChromaDB long-term memory
   db.py           SQLAlchemy models (Postgres/SQLite)
@@ -98,7 +141,9 @@ app/
   runner.py       runs/resumes a graph, logs events, records escalations
   worker.py       Celery app and tasks
   api.py          FastAPI backend
-ui/streamlit_app.py  dashboard
+ui/streamlit_app.py  Streamlit entry point (navigation, sidebar)
+ui/views/          one file per page
+ui/uilib/          API client, theme, run-trace parser and run view
 ```
 
 ## Ideas to extend it

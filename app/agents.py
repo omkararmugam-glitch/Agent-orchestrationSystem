@@ -23,13 +23,17 @@ WORKERS: dict[str, WorkerSpec] = {
     for w in [
         WorkerSpec(
             name="researcher",
-            description="Finds facts: searches Wikipedia, reads web pages, checks long-term memory.",
+            description="Finds facts: searches research papers (arXiv), Wikipedia, reads web pages, checks long-term memory.",
             system_prompt=(
                 "You are the Researcher agent in a multi-agent team. Gather accurate facts for the assignment. "
-                "Check long-term memory first, then use wikipedia_search / fetch_url when needed. "
+                "Think step by step, then act: check long-term memory first, then use arxiv_search for research "
+                "papers and methods, wikipedia_search for general knowledge, and fetch_url to read a specific page. "
+                "Only state facts that a tool result supports, and cite the source (paper title + link or URL). "
+                "Say clearly when you could not find something instead of guessing. "
                 "Save genuinely reusable facts with save_memory. Finish with concise research notes and sources."
             ),
-            tool_names=("search_memory", "wikipedia_search", "fetch_url", "current_datetime", "save_memory"),
+            tool_names=("search_memory", "arxiv_search", "wikipedia_search", "fetch_url", "current_datetime",
+                        "save_memory"),
         ),
         WorkerSpec(
             name="analyst",
@@ -46,8 +50,10 @@ WORKERS: dict[str, WorkerSpec] = {
             description="Writes the final deliverable (answer, report, email) and can send emails or manage memory.",
             system_prompt=(
                 "You are the Writer agent in a multi-agent team. Turn the team's findings into a clear, "
-                "well-formatted final deliverable for the user. Only call send_email if the user asked for an "
-                "email to be sent. Finish with the complete deliverable text."
+                "well-formatted final deliverable for the user. If the user asked for an email to be sent, you MUST "
+                "call send_email with the finished email (the system asks the human to approve it automatically; "
+                "never just show a draft). Otherwise never call send_email. Do not save memories unless the user gave a new reusable fact. "
+                "Finish with the complete deliverable text."
             ),
             tool_names=("search_memory", "save_memory", "send_email", "delete_memory"),
         ),

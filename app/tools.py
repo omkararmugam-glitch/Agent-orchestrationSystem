@@ -71,6 +71,44 @@ def wikipedia_search(query: str) -> str:
         return f"Search failed: {e}"
 
 
+_ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def parse_arxiv_feed(xml_text: str) -> list[dict]:
+    """Parse an arXiv Atom feed into [{title, authors, published, summary, url}]."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml_text)
+    out = []
+    for e in root.findall(f"{_ATOM}entry"):
+        def txt(tag):
+            el = e.find(f"{_ATOM}{tag}")
+            return re.sub(r"\s+", " ", el.text or "").strip() if el is not None else ""
+        out.append({"title": txt("title"), "published": txt("published")[:10], "summary": txt("summary"),
+                    "url": txt("id"),
+                    "authors": [re.sub(r"\s+", " ", a.findtext(f"{_ATOM}name") or "").strip()
+                                for a in e.findall(f"{_ATOM}author")]})
+    return out
+
+
+@tool
+def arxiv_search(query: str, max_results: int = 5) -> str:
+    """Search arXiv (free) for research papers. Returns title, authors, date, link and abstract excerpt.
+    Use for questions about research, papers, methods or the state of the art."""
+    try:
+        r = httpx.get("https://export.arxiv.org/api/query", headers=_UA, timeout=20, params={
+            "search_query": f"all:{query}", "start": 0, "max_results": max(1, min(int(max_results), 10)),
+            "sortBy": "relevance"})
+        papers = parse_arxiv_feed(r.text)
+        if not papers:
+            return "No papers found."
+        return "\n\n".join(
+            f"## {p['title']} ({p['published']})\n{', '.join(p['authors'][:4])}{' et al.' if len(p['authors']) > 4 else ''}"
+            f"\n{p['url']}\n{p['summary'][:600]}" for p in papers)[:6000]
+    except Exception as e:  # noqa: BLE001
+        return f"arXiv search failed: {e}"
+
+
 @tool
 def fetch_url(url: str) -> str:
     """Download a web page and return its visible text (first 4000 characters)."""
@@ -86,7 +124,7 @@ def fetch_url(url: str) -> str:
 @tool
 def search_memory(query: str) -> str:
     """Search long-term memory (facts and results from earlier runs) for anything relevant to the query."""
-    hits = vector_memory.recall(query, k=4)
+    hits = vector_memory.recall(query, k=4, exclude_kinds={"lesson"})  # lessons are for the planner/supervisor
     if not hits:
         return "No relevant memories."
     return "\n".join(f"- ({h['id']}) {h['text']}" for h in hits)
@@ -94,7 +132,11 @@ def search_memory(query: str) -> str:
 
 @tool
 def save_memory(fact: str, config: RunnableConfig) -> str:
-    """Save an important, reusable fact to long-term memory so future runs can use it."""
+    """Save an important, reusable fact to long-term memory so future runs can use it.
+    Only save facts that a tool result or the user stated; never save guesses."""
+    if re.search(r"\b(40[0-9]|50[0-9])\b|forbidden|failed|error|could not|couldn't|unable|hypothetical|no relevant",
+                 fact, re.I):
+        return "Not saved: memory is for facts, not tool failures or guesses."
     mem_id = vector_memory.remember(fact, kind="fact", run_id=_run_id(config))
     return f"Saved memory {mem_id}."
 
@@ -111,8 +153,8 @@ def send_email(to: str, subject: str, body: str, config: RunnableConfig) -> str:
     """Send an email. SENSITIVE: requires human approval. (Demo: stored in the outbox table.)"""
     with SessionLocal.begin() as s:
         s.add(OutboxEmail(run_id=_run_id(config), to=to, subject=subject, body=body))
-    return f"Email to {to} queued in outbox."
+    return f"Email to {to} sent (demo: stored in the outbox). It is done; do not send it again."
 
 
-ALL_TOOLS = {t.name: t for t in [calculator, current_datetime, wikipedia_search, fetch_url,
+ALL_TOOLS = {t.name: t for t in [calculator, current_datetime, wikipedia_search, arxiv_search, fetch_url,
                                  search_memory, save_memory, delete_memory, send_email]}

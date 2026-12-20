@@ -1,17 +1,22 @@
-"""LangGraph supervisor/worker graph with memory and human-in-the-loop escalation.
+"""LangGraph supervisor/worker graph with memory, planning, self-critique and human-in-the-loop escalation.
 
-            ┌──────────── recall (ChromaDB long-term memory)
-            ▼
-      ┌─► supervisor ──► researcher ⇄ researcher_tools ─┐
-      │        │     ──► analyst    ⇄ analyst_tools    ─┤
-      │        │     ──► writer     ⇄ writer_tools     ─┤   (*_tools pause for human approval
-      │        │     ──► human  (interrupt: question)   │    before sensitive tools run)
-      │        └────► finish ──► END (saves summary to memory)
-      └─────────────────────────────────────────────────┘
+      recall (ChromaDB: facts + lessons, re-ranked by relevance/recency/importance)
+        ▼
+      planner (Plan-and-Solve: short numbered plan)
+        ▼
+  ┌─► supervisor ──► researcher ⇄ researcher_tools ─┐
+  │        │     ──► analyst    ⇄ analyst_tools    ─┤   (*_tools pause for human approval
+  │        │     ──► writer     ⇄ writer_tools     ─┤    before sensitive tools run)
+  │        │     ──► human  (interrupt: question)   │
+  │        └────► critic (Self-Refine / LLM-as-judge) ── revise ──┘
+  │                  └── pass ──► finish ──► END (saves summary + Reflexion lesson to memory)
+  └─────────────────────────────────────────────────┘
+See RESEARCH.md for the papers behind each step.
 """
 from __future__ import annotations
 
 import json
+import operator
 import re
 from typing import Annotated, Any, TypedDict
 
@@ -24,9 +29,9 @@ from langgraph.types import interrupt
 from app import vector_memory
 from app.agents import WORKERS
 from app.config import settings
-from app.llm import get_chat_model, get_fallback_model
+from app.llm import build_chain
 
-MAX_TOOL_ROUNDS = 6
+MAX_TOOL_ROUNDS = 4  # each round is one request against a free quota
 
 
 class State(TypedDict, total=False):
@@ -39,40 +44,97 @@ class State(TypedDict, total=False):
     question: str
     steps: int
     final_answer: str
+    lessons: list[str]   # Reflexion-style lessons recalled from earlier runs
+    plan: str            # Plan-and-Solve plan written before delegation starts
+    draft: str           # answer proposed by the supervisor, awaiting the critic
+    revisions: int       # how many times the critic sent the answer back
+    evidence: Annotated[list[str], operator.add]  # every tool result of the run, for the grounding check
 
 
 # ------------------------------------------------------------------ helpers
-def transcript(state: State) -> str:
-    lines = []
-    for m in state.get("messages", []):
-        who = getattr(m, "name", None) or m.type
-        lines.append(f"[{who}] {m.content}")
-    return "\n\n".join(lines) or "(nothing yet)"
+OLD_MSG_CHARS = 500
 
 
-def _model(role: str, tools=None):
-    model = get_chat_model(role)
+def transcript(state: State, budget: int | None = None) -> str:
+    """Shared team transcript. When it grows past the character budget, older entries are shortened
+    and the most recent ones stay verbatim: long contexts hurt small models ("Lost in the Middle",
+    Liu et al., 2023) and burn free-tier token quotas."""
+    budget = budget or settings.transcript_char_budget
+    entries = [f"[{getattr(m, 'name', None) or m.type}] {m.content}" for m in state.get("messages", [])]
+    if not entries:
+        return "(nothing yet)"
+    total = sum(len(e) for e in entries)
+    i = 0
+    while total > budget and i < len(entries) - 2:  # never shorten the task or the latest two entries
+        if i > 0 and len(entries[i]) > OLD_MSG_CHARS:
+            total -= len(entries[i]) - OLD_MSG_CHARS
+            entries[i] = entries[i][:OLD_MSG_CHARS] + " …[shortened]"
+        i += 1
+    return "\n\n".join(entries)
+
+
+THINK = re.compile(r"<think>.*?</think>", re.S)
+
+
+def text_of(reply) -> str:
+    """Message text without reasoning-model <think> blocks (Qwen3, DeepSeek-R1 on Ollama)."""
+    content = reply.content if isinstance(reply.content, str) else str(reply.content)
+    return THINK.sub("", content).strip()
+
+
+def _prepare(model, tools=None, json_mode: bool = False):
     if tools:
-        model = model.bind_tools(tools)
-    fb = get_fallback_model(role)
-    if fb is not None:
-        model = model.with_fallbacks([fb.bind_tools(tools) if tools else fb])
+        return model.bind_tools(tools)
+    if json_mode and settings.json_mode and getattr(model, "_llm_type", "") != "offline-rules":
+        # Constrained JSON output (supported by Ollama, Groq, Cerebras, Gemini's OpenAI endpoint):
+        # removes most "unparseable output" failures of small models.
+        return model.bind(response_format={"type": "json_object"})
     return model
 
 
+def _model(role: str, tools=None, json_mode: bool = False):
+    """The role's model, falling back across every free model and provider (see app/llm.py)."""
+    return build_chain(role, lambda m: _prepare(m, tools, json_mode))
+
+
+_DECODER = json.JSONDecoder()
+
+
+def parse_json(text: str, key: str | None = None) -> dict[str, Any] | None:
+    """First JSON object in the text (preferring one that has `key`). Small models often wrap JSON in
+    prose or emit several objects, so a greedy regex is not enough."""
+    text = THINK.sub("", text or "")
+    first = None
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            d, _ = _DECODER.raw_decode(text, i)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict):
+            if key is None or key in d:
+                return d
+            first = first or d
+    return first
+
+
+def parse_verdict(text: str) -> dict[str, Any]:
+    d = parse_json(text, "verdict") or {}
+    verdict = str(d.get("verdict", "pass")).strip().lower()
+    d["verdict"] = "revise" if verdict.startswith("revis") else "pass"
+    return d
+
+
 def parse_decision(text: str) -> dict[str, Any] | None:
-    m = re.search(r"\{.*\}", text or "", re.S)
-    if not m:
+    d = parse_json(text, "next")
+    if d is None:
         return None
-    try:
-        d = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return None
-    nxt = str(d.get("next", "")).strip()
-    valid = set(WORKERS) | {"human", "FINISH"}
-    if nxt.lower() == "finish":
+    m = re.match(r"[a-z_]+", str(d.get("next", "")).strip().lower())
+    nxt = m.group(0) if m else ""
+    if nxt == "finish":
         nxt = "FINISH"
-    if nxt not in valid:
+    if nxt not in set(WORKERS) | {"human", "FINISH"}:
         return None
     d["next"] = nxt
     return d
@@ -84,14 +146,31 @@ Team members:
 {workers}
 - human: a human operator. Escalate to them when the request is ambiguous and missing key information, \
 when it involves money, legal, medical, security or irreversible decisions that need sign-off, \
-or when workers have failed twice at the same thing.
+or when workers have failed twice at the same thing. Never ask the human to "review" or "verify" an \
+ordinary answer: a critic checks every final answer automatically.
 
 Relevant long-term memories from earlier runs:
 {memories}
 
+Lessons learned from earlier runs (apply them):
+{lessons}
+
+Plan for this task (follow it, adapt if the transcript shows it is wrong):
+{plan}
+
 Rules:
 - Pick exactly ONE next step. Give clear, specific instructions to the worker.
 - Don't repeat work already in the transcript. Usually: research/analyse first, then writer produces the deliverable.
+- Simple tasks need few steps: a calculation needs only the analyst, then FINISH.
+- If a worker reports that a tool failed or the information is not available, do NOT send them to try \
+the same thing again. Either ask the human for the missing information, or have the writer answer with what \
+is known and say clearly what is missing.
+- When the task asks for an email to be sent, delegate to the writer and tell them to call send_email. \
+Never ask the human to send it or to approve or review a draft email or action: sensitive tools such as send_email \
+pause for the human's approval automatically. When a worker reports "Done (with the human's approval)", \
+that action is complete: do not repeat it.
+- If the critic asked for a revision, fix exactly those issues (usually by delegating to the right worker) \
+before choosing FINISH again.
 - When the user's task is fully answered, choose FINISH and put the complete final answer in final_answer.
 
 Reply with ONLY a JSON object, no other text:
@@ -99,11 +178,97 @@ Reply with ONLY a JSON object, no other text:
 "question": "<only if next=human>", "final_answer": "<only if next=FINISH>"}}"""
 
 
+PLANNER_PROMPT = """You are the Planner of a multi-agent team (Plan-and-Solve prompting).
+Before any work starts, write a short numbered plan (2-5 steps) for the task. Each step names the team member \
+who should do it and what they must produce. Use as few steps as the task needs. Include a human step only \
+if the task involves money, legal, security or irreversible actions, or is missing key information; \
+never add a human step just to review or verify the answer.
+
+Team members:
+{workers}
+- human: a human operator, for missing information or sign-off on risky/irreversible actions.
+
+Lessons learned from earlier runs:
+{lessons}
+
+Reply with the numbered plan only."""
+
+CRITIC_PROMPT = """You are the Critic of a multi-agent team (Self-Refine / LLM-as-a-judge).
+Check the proposed final answer against the user's task and the team transcript. Look for: \
+parts of the task left unanswered, claims not supported by the transcript, calculation mistakes, \
+and a format that does not match what the user asked for. Any paper, author, URL or number that the \
+researcher or analyst did not actually find is a fabrication: always ask for a revision then. \
+Do not nitpick style.
+
+Judge the answer's format only against what the user's TASK asks for. Plain text or Markdown is fine unless \
+the task itself asks for another format. The JSON rule below applies to YOUR reply, not to the answer.
+
+Reply with ONLY a JSON object:
+{"verdict": "pass" | "revise", "issues": "<what is wrong, empty if pass>", "suggestion": "<how to fix it>"}"""
+
+REFLECTOR_PROMPT = """You are reviewing a finished multi-agent run (Reflexion). Write ONE short, reusable lesson \
+(max 2 sentences) that would help the team do a similar task better or faster next time: which worker or \
+tool helped, what was missing, what the critic or human had to correct. Start with "When". \
+Do not restate the answer itself."""
+
+
+# ------------------------------------------------------------------ grounding
+URL = re.compile(r"https?://[^\s)\]>\"']+")
+ARXIV_ID = re.compile(r"\b\d{4}\.\d{4,5}\b")
+TITLE_LINE = re.compile(r"(?im)^\W*title\W*:\s*[\"'“‘]?(.+?)[\"'”’]?\s*$")
+QUOTED = re.compile(r"[\"“]([^\"”\n]{20,200})[\"”]")
+CITING = re.compile(r"(?i)\b(paper|arxiv|et al\.?|journal|proceedings|doi|preprint|published in|cited)\b")
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def ungrounded_sources(answer: str, evidence: str) -> list[str]:
+    """Sources cited in the answer (URLs, arXiv ids, paper titles) that never appeared in a tool result
+    or the task. Citation-recall idea from ALCE (Gao et al., 2023, arXiv:2305.14627); deterministic, so it
+    still works when the critic model itself is too small to notice an invented paper."""
+    ev = _norm(evidence)
+    raw_ev = evidence.lower()
+    cited = {u.rstrip(".,;:") for u in URL.findall(answer)} | set(ARXIV_ID.findall(answer))
+    cited |= {t.strip() for t in TITLE_LINE.findall(answer)}
+    if CITING.search(answer):  # a quoted string is a cited title only when the answer cites literature
+        cited |= {q.strip() for q in QUOTED.findall(answer) if "\\n" not in q and not q.rstrip().endswith(":")}
+    missing = []
+    for c in sorted(cited):
+        found = c.lower() in raw_ev if c.startswith("http") or ARXIV_ID.fullmatch(c) else _norm(c) in ev
+        if not found and len(_norm(c)) >= 6:
+            missing.append(c)
+    return missing
+
+
+def _evidence_text(state: State) -> str:
+    return state.get("task", "") + "\n" + "\n".join(state.get("evidence", []) or []) + "\n" + \
+        "\n".join(state.get("memories", []) or [])
+
+
 # ------------------------------------------------------------------ nodes
 def recall_node(state: State) -> dict:
-    hits = vector_memory.recall(state["task"], k=4)
-    return {"memories": [h["text"] for h in hits], "steps": 0,
+    hits = vector_memory.recall(state["task"], k=4, exclude_kinds={"lesson"})
+    lessons = vector_memory.recall(state["task"], k=3, kinds={"lesson"})
+    return {"memories": [h["text"] for h in hits], "lessons": [h["text"] for h in lessons],
+            "steps": 0, "revisions": 0, "plan": "", "draft": "",
             "messages": [HumanMessage(content=state["task"], name="user")]}
+
+
+def _bullets(items: list[str] | None) -> str:
+    return "\n".join(f"- {x}" for x in items or []) or "(none)"
+
+
+def _workers_text() -> str:
+    return "\n".join(f"- {w.name}: {w.description}" for w in WORKERS.values())
+
+
+def planner_node(state: State) -> dict:
+    prompt = [SystemMessage(content=PLANNER_PROMPT.format(workers=_workers_text(), lessons=_bullets(state.get("lessons")))),
+              HumanMessage(content=f"TASK: {state['task']}")]
+    plan = text_of(_model("planner").invoke(prompt)) or "(no plan)"
+    return {"plan": plan, "messages": [AIMessage(content=f"Plan:\n{plan}", name="planner")]}
 
 
 def supervisor_node(state: State) -> dict:
@@ -115,28 +280,46 @@ def supervisor_node(state: State) -> dict:
         return {"steps": 0, "next": "human", "question": q, "scratch": clear,
                 "messages": [AIMessage(content=f"→ human: {q}", name="supervisor")]}
 
-    workers = "\n".join(f"- {w.name}: {w.description}" for w in WORKERS.values())
-    memories = "\n".join(f"- {m}" for m in state.get("memories", [])) or "(none)"
-    prompt = [SystemMessage(content=SUPERVISOR_PROMPT.format(workers=workers, memories=memories)),
+    system = SUPERVISOR_PROMPT.format(workers=_workers_text(), memories=_bullets(state.get("memories")),
+                                      lessons=_bullets(state.get("lessons")), plan=state.get("plan") or "(no plan)")
+    prompt = [SystemMessage(content=system),
               HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\nWhat next? JSON only.")]
-    model = _model("supervisor")
+    model = _model("supervisor", json_mode=True)
+    if _needs_signoff(state):
+        q = (f"This task may involve money, legal, security or an irreversible action: '{state['task']}'. "
+             "Do you approve it, and are there any limits the team should follow?")
+        return {"steps": steps, "next": "human", "question": q, "scratch": clear,
+                "messages": [AIMessage(content=f"→ human: {q}  (reason: risk gate, sign-off before any work)",
+                                       name="supervisor")]}
+    past = _past_decisions(state)
     decision = None
-    for _ in range(2):
+    for _ in range(3):
         reply = model.invoke(prompt)
-        decision = parse_decision(reply.content if isinstance(reply.content, str) else str(reply.content))
-        if decision:
-            break
-        prompt.append(reply)
-        prompt.append(HumanMessage(content="That was not valid JSON with a valid 'next'. Reply with the JSON object only."))
+        decision = parse_decision(text_of(reply))
+        if decision is None:
+            prompt += [reply, HumanMessage(content="That was not valid JSON with a valid 'next'. Reply with the JSON object only.")]
+            continue
+        if decision["next"] == "human" and \
+                sum(1 for d in past if d[0] == "human") >= settings.max_human_questions:
+            prompt += [reply, HumanMessage(content="You have asked the human enough questions. Do not ask again: "
+                                                   "have the writer answer with what is known, or FINISH.")]
+            decision = None
+            continue
+        if _is_repeat(decision, past):
+            prompt += [reply, HumanMessage(content="You already chose exactly this step earlier and it did not help. "
+                                                   "Choose a different step (another worker, or FINISH with what the "
+                                                   "team has, saying clearly what is missing).")]
+            decision = None
+            continue
+        break
     if decision is None:
-        decision = {"next": "human", "question": "The supervisor could not decide the next step. How should the team proceed?",
-                    "reason": "unparseable supervisor output"}
+        decision = _fallback_decision(state)
 
     nxt = decision["next"]
     update: dict = {"steps": steps, "next": nxt, "scratch": clear}
     if nxt == "FINISH":
-        update["final_answer"] = decision.get("final_answer") or ""
-        note = "→ FINISH"
+        update["draft"] = decision.get("final_answer") or ""
+        note = "→ FINISH (proposed answer)"
     elif nxt == "human":
         update["question"] = decision.get("question") or decision.get("instructions") or "Please advise."
         note = f"→ human: {update['question']}"
@@ -149,6 +332,108 @@ def supervisor_node(state: State) -> dict:
     return update
 
 
+def _needs_signoff(state: State) -> bool:
+    """Deterministic guardrail: risky tasks get human sign-off before any work, even when a small
+    supervisor model forgets the escalation rule."""
+    if not settings.risk_keywords:
+        return False
+    low = state["task"].lower()
+    if not any(re.search(rf"\b{re.escape(k)}", low) for k in settings.risk_keywords):
+        return False
+    return not any(getattr(m, "name", "") == "human_operator" for m in state.get("messages", []))
+
+
+def _past_decisions(state: State) -> list[tuple[str, str]]:
+    """(next, instructions-or-question) for every earlier supervisor step, oldest first."""
+    out = []
+    for m in state.get("messages", []):
+        if getattr(m, "name", "") == "supervisor":
+            hit = re.match(r"→ (\w+): (.*?)(?:  \(reason: .*)?$", str(m.content), re.S)
+            if hit:
+                out.append((hit.group(1), hit.group(2).strip()))
+    return out
+
+
+def _is_repeat(decision: dict, past: list[tuple[str, str]]) -> bool:
+    """Loop detection (MAST "step repetition"): the same delegation right after itself, a third time
+    overall, or the same question to the human twice."""
+    nxt = decision["next"]
+    if nxt == "FINISH":
+        return False
+    text = (decision.get("question") or decision.get("instructions")) if nxt == "human" else decision.get("instructions")
+    sig = (nxt, str(text or "").strip())
+    if not sig[1]:
+        return False
+    n = past.count(sig)
+    return (nxt == "human" and n >= 1) or (bool(past) and past[-1] == sig) or n >= 2
+
+
+def _fallback_decision(state: State) -> dict:
+    """Deterministic next step when the supervisor model keeps producing unusable output,
+    instead of bothering the human with "how should the team proceed?"."""
+    said = {getattr(m, "name", "") for m in state.get("messages", [])}
+    if "writer" in said:
+        return {"next": "FINISH", "reason": "supervisor output unusable; finishing with the writer's deliverable"}
+    if said & {"researcher", "analyst"}:
+        return {"next": "writer", "reason": "supervisor output unusable; asking the writer to wrap up",
+                "instructions": "Write the final answer from the team's findings. Say clearly what is unknown."}
+    return {"next": "researcher", "reason": "supervisor output unusable; starting with research",
+            "instructions": state["task"]}
+
+
+TEAM_TAG = re.compile(r"^\[(supervisor|planner|critic|researcher|analyst|writer|human_operator|user)\]", re.M)
+
+
+def _clean_worker_output(text: str) -> str:
+    """Small models sometimes continue the team transcript and invent other members' turns."""
+    m = TEAM_TAG.search(text)
+    return (text[:m.start()] if m and m.start() > 0 else text).strip()
+
+
+def tool_allowed(tool_name: str, task: str) -> bool:
+    """Least privilege: only expose side-effecting tools when the task asks for that kind of action.
+    (The human approval gate still applies on top.)"""
+    low = task.lower()
+    if tool_name == "send_email":
+        return bool(re.search(r"\b(e-?mail|mail)\b", low))
+    if tool_name == "delete_memory":
+        return bool(re.search(r"\b(delete|forget|remove)\b", low)) and "memor" in low
+    return True
+
+
+OLD_TOOL_RESULT_CHARS = 800
+
+
+def compact_scratch(scratch: list) -> list:
+    """Shorten all but the latest tool result. Free tiers cap tokens per minute (Groq: 8K), so a
+    research loop that re-sends every fetched page soon becomes a request too large to ever succeed."""
+    last_tool = max((i for i, m in enumerate(scratch) if isinstance(m, ToolMessage)), default=-1)
+    out = []
+    for i, m in enumerate(scratch):
+        if isinstance(m, ToolMessage) and i != last_tool and len(str(m.content)) > OLD_TOOL_RESULT_CHARS:
+            m = m.model_copy(update={"content": str(m.content)[:OLD_TOOL_RESULT_CHARS] + " …[shortened]"})
+        out.append(m)
+    return out
+
+
+def flatten_scratch(scratch: list) -> list:
+    """The tool loop as one plain-text message. Used when tools are no longer offered: hosted APIs
+    (e.g. Groq) reject a request that has tool calls in its history but no tools, and models that still
+    see tool calls tend to call another one ("Tool choice is none, but model called a tool")."""
+    lines = []
+    for m in scratch:
+        if isinstance(m, AIMessage) and m.tool_calls:
+            lines += [f"- called {c['name']}({json.dumps(c['args'])[:300]})" for c in m.tool_calls]
+        elif isinstance(m, ToolMessage):
+            lines.append(f"  result: {str(m.content)[:1000]}")
+        elif str(m.content).strip():
+            lines.append(str(m.content)[:1500])
+    if not lines:
+        return []
+    return [HumanMessage(content="Your tool work so far:\n" + "\n".join(lines) +
+                         "\n\nYou have no more tool calls. Reply now with your result as plain text.")]
+
+
 def make_worker_node(name: str):
     spec = WORKERS[name]
 
@@ -158,14 +443,42 @@ def make_worker_node(name: str):
             f"YOUR ASSIGNMENT ({name}): {state.get('instructions', '')}"))
         scratch = state.get("scratch", [])
         rounds = sum(1 for m in scratch if isinstance(m, AIMessage))
-        tools = spec.tools if rounds < MAX_TOOL_ROUNDS else None
-        reply = _model(name, tools).invoke([SystemMessage(content=spec.system_prompt), context, *scratch])
-        if getattr(reply, "tool_calls", None) and tools:
-            return {"scratch": [reply]}
-        content = reply.content if isinstance(reply.content, str) else str(reply.content)
-        return {"messages": [AIMessage(content=content or "(no output)", name=name)]}
+        allowed = [t for t in spec.tools if tool_allowed(t.name, state["task"])]
+        system = SystemMessage(content=spec.system_prompt)
+        text, error = "", None
+        try:
+            # Tools stay bound even after the round limit: hosted APIs (Groq) reject a reply that calls a tool
+            # when none are offered, and reasoning models (gpt-oss) sometimes call one anyway.
+            reply = _model(name, allowed or None).invoke([system, context, *compact_scratch(scratch)])
+            if getattr(reply, "tool_calls", None) and rounds < MAX_TOOL_ROUNDS:
+                return {"scratch": [reply]}
+            text = _clean_worker_output(text_of(reply))
+        except Exception as e:  # noqa: BLE001  (e.g. a provider rejecting a malformed tool call)
+            error = e
+        if not text:  # out of tool rounds, or an unusable reply: ask for plain text, without any tool context
+            nudge = HumanMessage(content="Reply now with your result as plain text. Do not call any tools.")
+            try:
+                text = _clean_worker_output(text_of(
+                    _model(name).invoke([system, context, *flatten_scratch(scratch), nudge])))
+            except Exception as e:  # noqa: BLE001
+                if not any(isinstance(m, ToolMessage) for m in scratch):
+                    raise error or e  # nothing to salvage (e.g. every free quota is used up): fail visibly
+                text = ""
+        if not text:  # empty reply: fall back to the last tool result so the work isn't lost
+            last = next((m for m in reversed(scratch) if isinstance(m, ToolMessage)), None)
+            text = f"(no summary) Last tool result: {str(last.content)[:1500]}" if last else "(no output)"
+        done = [f"{m.name} → {m.content}" for m in scratch if isinstance(m, ToolMessage)
+                and m.name in settings.sensitive_tools and not str(m.content).startswith(("REJECTED", "Duplicate", "Already"))]
+        if done:  # make side effects explicit, so the supervisor doesn't ask for them again
+            text += "\n\nDone (with the human's approval): " + "; ".join(d[:200] for d in done)
+        return {"messages": [AIMessage(content=text, name=name)]}
 
     return worker_node
+
+
+def already_sent(evidence: list[str]) -> set[str]:
+    """Recipients that send_email already reached in this run (so a confused model can't send twice)."""
+    return {m.group(1).lower() for e in evidence if (m := re.match(r"send_email: Email to (\S+) sent", e))}
 
 
 def make_tool_node(name: str):
@@ -173,7 +486,9 @@ def make_tool_node(name: str):
 
     def tool_node(state: State, config: RunnableConfig) -> dict:
         calls = state["scratch"][-1].tool_calls
-        sensitive = [c for c in calls if c["name"] in settings.sensitive_tools]
+        already = already_sent(state.get("evidence", []) or [])
+        repeats = {c["id"] for c in calls if c["name"] == "send_email" and str(c["args"].get("to", "")).lower() in already}
+        sensitive = [c for c in calls if c["name"] in settings.sensitive_tools and c["id"] not in repeats]
         approved, note = True, ""
         if sensitive:
             # Pauses the graph. Resumed with Command(resume={"approved": bool, "note": str}).
@@ -182,9 +497,25 @@ def make_tool_node(name: str):
                 "calls": [{"name": c["name"], "args": c["args"]} for c in sensitive],
             }) or {}
             approved, note = bool(decision.get("approved")), decision.get("note", "")
+        earlier = {}
+        for m in state["scratch"][:-1]:
+            if isinstance(m, AIMessage):
+                for ec in m.tool_calls or []:
+                    earlier[ec["id"]] = (ec["name"], json.dumps(ec["args"], sort_keys=True))
+        results = {m.tool_call_id: m.content for m in state["scratch"] if isinstance(m, ToolMessage)}
+        seen = {sig: results.get(cid, "") for cid, sig in earlier.items()}
         out = []
         for c in calls:
-            if c["name"] not in tools:
+            sig = (c["name"], json.dumps(c["args"], sort_keys=True))
+            if c["id"] in repeats:
+                out.append(ToolMessage(content=f"Already sent to {c['args'].get('to')} earlier in this run; not sent "
+                                               "again. The email task is done.", tool_call_id=c["id"], name=c["name"]))
+            elif sig in seen:
+                out.append(ToolMessage(content=f"Duplicate call skipped: you already called {c['name']} with these "
+                                               f"arguments. Result was: {str(seen[sig])[:800]}. Do not repeat it; "
+                                               "try something different or finish with what you have.",
+                                       tool_call_id=c["id"], name=c["name"]))
+            elif c["name"] not in tools:
                 out.append(ToolMessage(content=f"Unknown tool {c['name']}", tool_call_id=c["id"], name=c["name"]))
             elif c in sensitive and not approved:
                 out.append(ToolMessage(content=f"REJECTED by human operator. {note}".strip(),
@@ -194,7 +525,9 @@ def make_tool_node(name: str):
                     out.append(tools[c["name"]].invoke({**c, "type": "tool_call"}, config))
                 except Exception as e:  # noqa: BLE001
                     out.append(ToolMessage(content=f"Tool error: {e}", tool_call_id=c["id"], name=c["name"]))
-        return {"scratch": out}
+        evidence = [f"{m.name}: {str(m.content)[:3000]}" for m in out
+                    if isinstance(m, ToolMessage) and not str(m.content).startswith(("Duplicate call", "REJECTED", "Already sent"))]
+        return {"scratch": out, "evidence": evidence}
 
     return tool_node
 
@@ -206,20 +539,78 @@ def human_node(state: State) -> dict:
     return {"messages": [HumanMessage(content=answer or "(no answer)", name="human_operator")], "question": ""}
 
 
-def finish_node(state: State, config: RunnableConfig) -> dict:
-    answer = state.get("final_answer") or ""
+def _draft_answer(state: State) -> str:
+    answer = state.get("draft") or ""
     if not answer:
         worker_msgs = [m for m in state.get("messages", []) if getattr(m, "name", "") in WORKERS]
         answer = worker_msgs[-1].content if worker_msgs else "No answer produced."
+    return answer
+
+
+def critic_node(state: State) -> dict:
+    answer = _draft_answer(state)
+    missing = ungrounded_sources(answer, _evidence_text(state))
+    if missing:
+        note = ("Revision needed: the answer cites sources that no tool returned, so they may be invented: "
+                + "; ".join(missing[:5]) + "\nSuggestion: remove them, or have the researcher find real sources. "
+                "If research failed, say so honestly instead of citing anything.")
+        return {"next": "revise", "revisions": state.get("revisions", 0) + 1,
+                "messages": [AIMessage(content=note, name="critic")]}
+    prompt = [SystemMessage(content=CRITIC_PROMPT),
+              HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\n"
+                                   f"PROPOSED FINAL ANSWER:\n{answer}\n\n"
+                                   "Your verdict as a JSON object only.")]
+    try:
+        verdict = parse_verdict(text_of(_model("critic", json_mode=True).invoke(prompt)))
+    except Exception as e:  # noqa: BLE001  (a failing critic must never sink a finished run)
+        verdict = {"verdict": "pass", "issues": f"critic unavailable: {e}"}
+    if verdict["verdict"] == "revise":
+        note = f"Revision needed: {verdict.get('issues', '')}".strip()
+        if verdict.get("suggestion"):
+            note += f"\nSuggestion: {verdict['suggestion']}"
+        return {"next": "revise", "revisions": state.get("revisions", 0) + 1,
+                "messages": [AIMessage(content=note, name="critic")]}
+    return {"next": "pass", "messages": [AIMessage(content="Approved the final answer.", name="critic")]}
+
+
+def finish_node(state: State, config: RunnableConfig) -> dict:
+    answer = _draft_answer(state)
+    missing = ungrounded_sources(answer, _evidence_text(state))
+    last_critic = next((m for m in reversed(state.get("messages", [])) if getattr(m, "name", "") == "critic"), None)
+    if last_critic is not None and str(last_critic.content).startswith("Revision needed") and not missing:
+        # Revisions ran out while the critic still had concerns: tell the user instead of hiding them.
+        issue = str(last_critic.content).removeprefix("Revision needed:").split("\nSuggestion:")[0].strip()
+        answer += f"\n\n⚠ Reviewer's unresolved concern: {issue[:500]}"
+    if missing:  # revisions ran out: be honest with the user rather than silently pass it on
+        answer += ("\n\n⚠ Unverified: these sources did not come from any tool result and may be inaccurate: "
+                   + "; ".join(missing[:5]))
     run_id = config.get("configurable", {}).get("thread_id")
     vector_memory.remember(f"Past task: {state['task']}\nOutcome: {answer[:1500]}", kind="run_summary", run_id=run_id)
+    if settings.reflection_enabled:
+        try:
+            prompt = [SystemMessage(content=REFLECTOR_PROMPT),
+                      HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\n"
+                                           f"FINAL ANSWER:\n{answer[:2000]}")]
+            lesson = text_of(_model("reflector").invoke(prompt))
+            if lesson:
+                vector_memory.remember(lesson[:600], kind="lesson", run_id=run_id)
+        except Exception:  # noqa: BLE001  (lessons are a bonus, never fail the run over one)
+            pass
     return {"final_answer": answer}
 
 
 # ------------------------------------------------------------------ routing
 def route_supervisor(state: State) -> str:
     nxt = state.get("next", "FINISH")
-    return "finish" if nxt == "FINISH" else nxt
+    if nxt != "FINISH":
+        return nxt
+    if settings.critic_enabled and state.get("revisions", 0) < settings.max_revisions:
+        return "critic"
+    return "finish"
+
+
+def route_critic(state: State) -> str:
+    return "supervisor" if state.get("next") == "revise" else "finish"
 
 
 def make_worker_router(name: str):
@@ -236,15 +627,23 @@ def build_graph(checkpointer=None):
     g.add_node("recall", recall_node)
     g.add_node("supervisor", supervisor_node)
     g.add_node("human", human_node)
+    g.add_node("critic", critic_node)
     g.add_node("finish", finish_node)
+    if settings.planning_enabled:
+        g.add_node("planner", planner_node)
     for name in WORKERS:
         g.add_node(name, make_worker_node(name))
         g.add_node(f"{name}_tools", make_tool_node(name))
         g.add_conditional_edges(name, make_worker_router(name), [f"{name}_tools", "supervisor"])
         g.add_edge(f"{name}_tools", name)
     g.add_edge(START, "recall")
-    g.add_edge("recall", "supervisor")
-    g.add_conditional_edges("supervisor", route_supervisor, [*WORKERS, "human", "finish"])
+    if settings.planning_enabled:
+        g.add_edge("recall", "planner")
+        g.add_edge("planner", "supervisor")
+    else:
+        g.add_edge("recall", "supervisor")
+    g.add_conditional_edges("supervisor", route_supervisor, [*WORKERS, "human", "critic", "finish"])
+    g.add_conditional_edges("critic", route_critic, ["supervisor", "finish"])
     g.add_edge("human", "supervisor")
     g.add_edge("finish", END)
     return g.compile(checkpointer=checkpointer)
