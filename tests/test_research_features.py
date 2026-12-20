@@ -362,3 +362,29 @@ def test_waits_for_per_minute_limits_but_not_daily_ones(monkeypatch):
     calls.clear()
     with pytest.raises(RuntimeError):
         llm._invoke_waiting(RunnableLambda(flaky), "x", None)
+
+
+def test_busy_provider_rests_for_a_minute():
+    from datetime import datetime, timezone
+
+    from app import llm
+    from app.db import ModelCall, SessionLocal
+
+    llm._record("critic", "gemini · busy-model", False, "Error code: 503 - model is experiencing high demand", None)
+    with SessionLocal() as s:
+        row = s.query(ModelCall).filter_by(model="gemini · busy-model").one()
+    until = row.blocked_until if row.blocked_until.tzinfo else row.blocked_until.replace(tzinfo=timezone.utc)
+    assert 30 < (until - datetime.now(timezone.utc)).total_seconds() <= 60
+
+
+def test_gemini_gets_tool_history_as_text():
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+
+    from app.llm import tool_turns_as_text
+
+    msgs = [SystemMessage(content="sys"), HumanMessage(content="task"),
+            AIMessage(content="", tool_calls=[{"name": "calculator", "args": {"expression": "6*7"}, "id": "c1"}]),
+            ToolMessage(content="42", tool_call_id="c1", name="calculator")]
+    out = tool_turns_as_text(msgs)
+    assert [type(m).__name__ for m in out] == ["SystemMessage", "HumanMessage", "HumanMessage"]
+    assert "calculator" in out[-1].content and "42" in out[-1].content

@@ -133,6 +133,7 @@ def get_fallback_models(role: str) -> list[BaseChatModel]:
 
 # ------------------------------------------------------------------ quota tracking
 QUOTA_HINT = re.compile(r"(?i)\b(429|rate.?limit|quota|resource.?exhausted|too many requests)")
+BUSY_HINT = re.compile(r"(?i)\b(503|unavailable|overloaded|high demand|timed out|timeout)\b")  # provider busy: rest a minute
 WAIT = re.compile(r"(?i)try again in\s+(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:([\d.]+)s)?")
 
 
@@ -175,6 +176,8 @@ def _record(role: str, name: str, ok: bool, error: str | None, config) -> None:
     blocked = None
     if not ok and error and QUOTA_HINT.search(error):
         blocked = datetime.now(timezone.utc) + timedelta(seconds=cooldown_seconds(error))
+    elif not ok and error and BUSY_HINT.search(error):
+        blocked = datetime.now(timezone.utc) + timedelta(seconds=60)
     try:
         with SessionLocal.begin() as s:
             s.add(ModelCall(run_id=run_id, role=role, model=name, ok=ok, error=(error or "")[:1000] or None,
@@ -198,7 +201,10 @@ def build_chain(role: str, prepare: Callable[[BaseChatModel], Runnable]) -> Runn
                 raise
             continue
         name = label(provider, model)
-        chain.append(prepare(llm).with_listeners(
+        runnable = prepare(llm)
+        if provider == "gemini":
+            runnable = RunnableLambda(tool_turns_as_text, name="gemini-tool-history") | runnable
+        chain.append(runnable.with_listeners(
             on_end=lambda run, config, n=name: _record(role, n, True, None, config),
             on_error=lambda run, config, n=name: _record(role, n, False, str(run.error), config)))
     if not chain:
@@ -208,6 +214,35 @@ def build_chain(role: str, prepare: Callable[[BaseChatModel], Runnable]) -> Runn
     if all(p in ("offline",) for p, _ in cands):
         return full
     return RunnableLambda(lambda inp, config: _invoke_waiting(full, inp, config), name=f"free-models:{role}")
+
+
+def tool_turns_as_text(messages):
+    """Gemini's OpenAI-compatible endpoint rejects earlier tool calls that lack Gemini's own "thought
+    signature", which OpenAI-style clients don't keep. So for Gemini, earlier tool calls and their results
+    are passed as plain text; the model can still call new tools."""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    if not isinstance(messages, list):
+        return messages
+    out, buf = [], []
+
+    def flush():
+        if buf:
+            out.append(HumanMessage(content="Tool calls you already made and their results:\n" + "\n".join(buf)))
+            buf.clear()
+
+    for m in messages:
+        if isinstance(m, AIMessage) and m.tool_calls:
+            if str(m.content).strip():
+                buf.append(str(m.content)[:500])
+            buf.extend(f"- called {c['name']}({str(c['args'])[:300]})" for c in m.tool_calls)
+        elif isinstance(m, ToolMessage):
+            buf.append(f"  result of {m.name}: {str(m.content)[:2000]}")
+        else:
+            flush()
+            out.append(m)
+    flush()
+    return out
 
 
 MAX_WAIT_SECONDS = 70  # per-minute limits clear within a minute; daily ones don't, so fail fast on those

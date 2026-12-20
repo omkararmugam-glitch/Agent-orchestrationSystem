@@ -50,8 +50,8 @@ class Settings:
     openrouter_supervisor_model: str = field(default_factory=lambda: _env("OPENROUTER_SUPERVISOR_MODEL", "openai/gpt-oss-120b:free"))
     openrouter_worker_model: str = field(default_factory=lambda: _env("OPENROUTER_WORKER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"))
     gemini_api_key: str = field(default_factory=lambda: _env("GEMINI_API_KEY"))
-    gemini_supervisor_model: str = field(default_factory=lambda: _env("GEMINI_SUPERVISOR_MODEL", "gemini-3.8-flash"))
-    gemini_worker_model: str = field(default_factory=lambda: _env("GEMINI_WORKER_MODEL", "gemini-3.8-flash"))
+    gemini_supervisor_model: str = field(default_factory=lambda: _env("GEMINI_SUPERVISOR_MODEL", "gemini-3.5-flash"))
+    gemini_worker_model: str = field(default_factory=lambda: _env("GEMINI_WORKER_MODEL", "gemini-3.5-flash-lite"))
     cerebras_api_key: str = field(default_factory=lambda: _env("CEREBRAS_API_KEY"))
     cerebras_supervisor_model: str = field(default_factory=lambda: _env("CEREBRAS_SUPERVISOR_MODEL", "gpt-oss-120b"))
     cerebras_worker_model: str = field(default_factory=lambda: _env("CEREBRAS_WORKER_MODEL", "qwen-3.8-27b"))
@@ -60,7 +60,7 @@ class Settings:
     # so every model in the pool adds daily capacity (Groq: ~100 requests/day per model).
     groq_extra_models: list[str] = field(default_factory=lambda: _list("GROQ_EXTRA_MODELS", "qwen/qwen3.8-27b"))
     cerebras_extra_models: list[str] = field(default_factory=lambda: _list("CEREBRAS_EXTRA_MODELS", ""))
-    gemini_extra_models: list[str] = field(default_factory=lambda: _list("GEMINI_EXTRA_MODELS", ""))
+    gemini_extra_models: list[str] = field(default_factory=lambda: _list("GEMINI_EXTRA_MODELS", "gemini-3.1-flash-lite,gemini-3.8-flash"))
     openrouter_extra_models: list[str] = field(default_factory=lambda: _list("OPENROUTER_EXTRA_MODELS", ""))
 
     ollama_base_url: str = field(default_factory=lambda: _env("OLLAMA_BASE_URL", "http://localhost:11434"))
