@@ -13,7 +13,13 @@ providers, comma-separated; they are tried in order when the primary errors (e.g
 """
 from __future__ import annotations
 
+import re
+import time
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+
 from langchain_core.language_models import BaseChatModel
+from langchain_core.runnables import Runnable, RunnableLambda
 
 from app.config import settings
 
@@ -38,7 +44,11 @@ def model_name(provider: str, role: str) -> str:
     return getattr(settings, sup_attr if role in STRONG_ROLES else wrk_attr)
 
 
-def _build(provider: str, role: str) -> BaseChatModel:
+EXTRA_MODELS_ATTR = {p: f"{p}_extra_models" for p in OPENAI_COMPATIBLE}
+PROVIDER_ORDER = ["groq", "cerebras", "gemini", "openrouter"]  # free providers added automatically when keyed
+
+
+def _build(provider: str, role: str, model: str | None = None) -> BaseChatModel:
     provider = provider.lower().strip()
     if provider not in FREE_PROVIDERS:
         raise ValueError(f"Provider '{provider}' is not allowed. Use one of {sorted(FREE_PROVIDERS)} (free only).")
@@ -51,52 +61,207 @@ def _build(provider: str, role: str) -> BaseChatModel:
     from langchain_openai import ChatOpenAI  # generic OpenAI-compatible client, no OpenAI account needed
 
     if provider == "ollama":
-        return ChatOpenAI(model=settings.ollama_model, api_key="ollama",
+        return ChatOpenAI(model=model or settings.ollama_model, api_key="ollama",
                           base_url=settings.ollama_base_url.rstrip("/") + "/v1", temperature=0, timeout=300)
 
     base_url, key_attr, _, _, signup = OPENAI_COMPATIBLE[provider]
     key = getattr(settings, key_attr)
     if not key:
         raise RuntimeError(f"{key_attr.upper()} is empty. Get a free key at {signup}")
-    model = model_name(provider, role)
+    model = model or model_name(provider, role)
     if provider == "openrouter" and not model.endswith(":free"):
         raise ValueError(f"OpenRouter model '{model}' is not a free variant. Use a model id ending in ':free'.")
-    return ChatOpenAI(model=model, api_key=key, base_url=base_url(), temperature=0, max_retries=2, timeout=60)
+    # One quick retry only: on a quota error it is faster to move on to the next free model.
+    return ChatOpenAI(model=model, api_key=key, base_url=base_url(), temperature=0, max_retries=1, timeout=60)
 
 
 def _provider_for(role: str) -> str:
     return settings.worker_provider if role not in STRONG_ROLES else settings.supervisor_provider
 
 
+def _provider_models(provider: str, role: str) -> list[str]:
+    """The provider's models for this role, best first: its role model, its other model, then extras."""
+    if provider == "ollama":
+        return [settings.ollama_model]
+    if provider == "offline":
+        return ["rules"]
+    other = "researcher" if role in STRONG_ROLES else "supervisor"
+    names = [model_name(provider, role), model_name(provider, other), *getattr(settings, EXTRA_MODELS_ATTR[provider])]
+    return list(dict.fromkeys(names))
+
+
+def _has_key(provider: str) -> bool:
+    return provider in OPENAI_COMPATIBLE and bool(getattr(settings, OPENAI_COMPATIBLE[provider][1]))
+
+
+def candidates(role: str) -> list[tuple[str, str]]:
+    """Every free (provider, model) this role may use, in order: the configured provider's models, then
+    FALLBACK_PROVIDER, then any other free provider that has a key. One quota running out never blocks a run."""
+    primary = _provider_for(role).lower().strip()
+    providers = [primary, *(p.strip().lower() for p in settings.fallback_provider.split(",") if p.strip())]
+    if primary != "offline":
+        providers += [p for p in PROVIDER_ORDER if _has_key(p)]
+    out: list[tuple[str, str]] = []
+    for p in dict.fromkeys(providers):
+        if p in OPENAI_COMPATIBLE and not _has_key(p) and p != primary:
+            continue  # a fallback without a key is skipped (the primary still errors loudly)
+        if p not in FREE_PROVIDERS:
+            raise ValueError(f"Provider '{p}' is not allowed. Use one of {sorted(FREE_PROVIDERS)} (free only).")
+        out += [(p, m) for m in _provider_models(p, role)]
+    return list(dict.fromkeys(out))
+
+
+def label(provider: str, model: str) -> str:
+    return provider if provider == "offline" else f"{provider} · {model}"
+
+
 def get_chat_model(role: str) -> BaseChatModel:
     """role = 'supervisor' | 'planner' | 'critic' | 'reflector' | a worker name."""
-    return _build(_provider_for(role), role)
-
-
-def _sibling_model(provider: str, role: str) -> BaseChatModel | None:
-    """The same provider's other configured model. Free tiers count quotas per model (Groq: 100
-    requests/day each for gpt-oss-120b and gpt-oss-20b), so switching model often gets past a 429."""
-    provider = provider.lower().strip()
-    if provider not in OPENAI_COMPATIBLE:
-        return None
-    other = "researcher" if role in STRONG_ROLES else "supervisor"
-    if model_name(provider, other) == model_name(provider, role):
-        return None
-    try:
-        return _build(provider, other)
-    except Exception:  # noqa: BLE001
-        return None
+    provider, model = candidates(role)[0]
+    return _build(provider, role, model)
 
 
 def get_fallback_models(role: str) -> list[BaseChatModel]:
-    primary = _provider_for(role)
-    sibling = _sibling_model(primary, role)
-    out = [sibling] if sibling else []
-    for fb in (p.strip() for p in settings.fallback_provider.split(",")):
-        if not fb or fb == primary:
-            continue
+    out = []
+    for provider, model in candidates(role)[1:]:
         try:
-            out.append(_build(fb, role))
+            out.append(_build(provider, role, model))
         except Exception:  # noqa: BLE001  (missing key etc.: skip that fallback)
             continue
     return out
+
+
+# ------------------------------------------------------------------ quota tracking
+QUOTA_HINT = re.compile(r"(?i)\b(429|rate.?limit|quota|resource.?exhausted|too many requests)")
+BUSY_HINT = re.compile(r"(?i)\b(503|unavailable|overloaded|high demand|timed out|timeout)\b")  # provider busy: rest a minute
+WAIT = re.compile(r"(?i)try again in\s+(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:([\d.]+)s)?")
+
+
+def cooldown_seconds(error: str) -> float:
+    """How long to skip a model after a quota error: the wait the provider names, else a guess."""
+    m = WAIT.search(error or "")
+    if m and any(m.groups()):
+        h, mi, se = (float(x) if x else 0.0 for x in m.groups())
+        return max(5.0, h * 3600 + mi * 60 + se)
+    if re.search(r"(?i)per day|daily|RPD|TPD", error or ""):
+        return 3600.0
+    return 60.0
+
+
+def blocked_models() -> dict[str, datetime]:
+    """label -> time its quota frees up, for models that hit a quota recently."""
+    from sqlalchemy import func, select
+
+    from app.db import ModelCall, SessionLocal
+
+    now = datetime.now(timezone.utc)
+    try:
+        with SessionLocal() as s:
+            rows = s.execute(select(ModelCall.model, func.max(ModelCall.blocked_until))
+                             .where(ModelCall.blocked_until.is_not(None)).group_by(ModelCall.model)).all()
+    except Exception:  # noqa: BLE001  (table not created yet)
+        return {}
+    out = {}
+    for name, until in rows:
+        until = until if until is None or until.tzinfo else until.replace(tzinfo=timezone.utc)
+        if until and until > now:
+            out[name] = until
+    return out
+
+
+def _record(role: str, name: str, ok: bool, error: str | None, config) -> None:
+    from app.db import ModelCall, SessionLocal
+
+    run_id = ((config or {}).get("configurable") or {}).get("thread_id")
+    blocked = None
+    if not ok and error and QUOTA_HINT.search(error):
+        blocked = datetime.now(timezone.utc) + timedelta(seconds=cooldown_seconds(error))
+    elif not ok and error and BUSY_HINT.search(error):
+        blocked = datetime.now(timezone.utc) + timedelta(seconds=60)
+    try:
+        with SessionLocal.begin() as s:
+            s.add(ModelCall(run_id=run_id, role=role, model=name, ok=ok, error=(error or "")[:1000] or None,
+                            blocked_until=blocked))
+    except Exception:  # noqa: BLE001  (tracking must never break a run)
+        pass
+
+
+def build_chain(role: str, prepare: Callable[[BaseChatModel], Runnable]) -> Runnable:
+    """The role's model with every other free model as a fallback. Models whose quota ran out are moved
+    to the back (not dropped, in case every model is limited). Each call is recorded for the dashboard."""
+    blocked = blocked_models()
+    cands = candidates(role)
+    cands = [c for c in cands if label(*c) not in blocked] + [c for c in cands if label(*c) in blocked]
+    chain = []
+    for i, (provider, model) in enumerate(cands):
+        try:
+            llm = _build(provider, role, model)
+        except Exception:  # noqa: BLE001
+            if i == 0 and len(cands) == 1:
+                raise
+            continue
+        name = label(provider, model)
+        runnable = prepare(llm)
+        if provider == "gemini":
+            runnable = RunnableLambda(tool_turns_as_text, name="gemini-tool-history") | runnable
+        chain.append(runnable.with_listeners(
+            on_end=lambda run, config, n=name: _record(role, n, True, None, config),
+            on_error=lambda run, config, n=name: _record(role, n, False, str(run.error), config)))
+    if not chain:
+        provider, model = cands[0]
+        _build(provider, role, model)  # raises the real configuration error
+    full = chain[0].with_fallbacks(chain[1:]) if len(chain) > 1 else chain[0]
+    if all(p in ("offline",) for p, _ in cands):
+        return full
+    return RunnableLambda(lambda inp, config: _invoke_waiting(full, inp, config), name=f"free-models:{role}")
+
+
+def tool_turns_as_text(messages):
+    """Gemini's OpenAI-compatible endpoint rejects earlier tool calls that lack Gemini's own "thought
+    signature", which OpenAI-style clients don't keep. So for Gemini, earlier tool calls and their results
+    are passed as plain text; the model can still call new tools."""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    if not isinstance(messages, list):
+        return messages
+    out, buf = [], []
+
+    def flush():
+        if buf:
+            out.append(HumanMessage(content="Tool calls you already made and their results:\n" + "\n".join(buf)))
+            buf.clear()
+
+    for m in messages:
+        if isinstance(m, AIMessage) and m.tool_calls:
+            if str(m.content).strip():
+                buf.append(str(m.content)[:500])
+            buf.extend(f"- called {c['name']}({str(c['args'])[:300]})" for c in m.tool_calls)
+        elif isinstance(m, ToolMessage):
+            buf.append(f"  result of {m.name}: {str(m.content)[:2000]}")
+        else:
+            flush()
+            out.append(m)
+    flush()
+    return out
+
+
+MAX_WAIT_SECONDS = 70  # per-minute limits clear within a minute; daily ones don't, so fail fast on those
+WAIT_ROUNDS = 3
+
+
+def _invoke_waiting(runnable: Runnable, inp, config):
+    """Every model in the pool failed. If the soonest quota frees up within a minute or so (per-minute
+    limits: Groq allows ~10 requests and 8K tokens a minute), wait for it and try again."""
+    for attempt in range(WAIT_ROUNDS + 1):
+        try:
+            return runnable.invoke(inp, config)
+        except Exception as e:  # noqa: BLE001
+            if attempt == WAIT_ROUNDS or not QUOTA_HINT.search(f"{type(e).__name__} {e}"):
+                raise
+            blocked = blocked_models()
+            if not blocked:
+                raise
+            wait = (min(blocked.values()) - datetime.now(timezone.utc)).total_seconds()
+            if wait > MAX_WAIT_SECONDS:
+                raise
+            time.sleep(max(1.0, wait + 1))

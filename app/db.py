@@ -91,6 +91,20 @@ class OutboxEmail(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
+class ModelCall(Base):
+    """One LLM request: which free model served it, and whether it hit a quota. Shared by the API and
+    Celery workers, so every process skips a model whose free quota ran out."""
+    __tablename__ = "model_calls"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    role: Mapped[str] = mapped_column(String(32))
+    model: Mapped[str] = mapped_column(String(160), index=True)  # "provider · model id"
+    ok: Mapped[bool] = mapped_column(default=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    blocked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, index=True)
+
+
 _url = settings.database_url
 if _url.startswith("postgresql://"):
     _url = _url.replace("postgresql://", "postgresql+psycopg://", 1)

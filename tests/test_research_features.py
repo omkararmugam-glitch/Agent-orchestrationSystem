@@ -253,7 +253,7 @@ def test_flatten_scratch_drops_tool_call_structure():
     assert flatten_scratch([]) == []
 
 
-def test_same_provider_other_model_is_first_fallback(monkeypatch):
+def test_free_model_pool_order(monkeypatch):
     from app import llm
     from app.config import settings
 
@@ -261,9 +261,60 @@ def test_same_provider_other_model_is_first_fallback(monkeypatch):
     monkeypatch.setattr(settings, "worker_provider", "groq")
     monkeypatch.setattr(settings, "fallback_provider", "")
     monkeypatch.setattr(settings, "groq_api_key", "test-key")
-    fbs = llm.get_fallback_models("supervisor")
-    assert [m.model_name for m in fbs] == [settings.groq_worker_model]
-    assert [m.model_name for m in llm.get_fallback_models("analyst")] == [settings.groq_supervisor_model]
+    monkeypatch.setattr(settings, "groq_extra_models", ["qwen/qwen3.8-27b"])
+    monkeypatch.setattr(settings, "cerebras_api_key", "c-key")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    sup = llm.candidates("supervisor")
+    assert sup[:3] == [("groq", settings.groq_supervisor_model), ("groq", settings.groq_worker_model),
+                       ("groq", "qwen/qwen3.8-27b")]
+    assert ("cerebras", settings.cerebras_supervisor_model) in sup      # keyed providers join automatically
+    assert not any(p == "gemini" for p, _ in sup)                       # no key, not used
+    assert llm.candidates("analyst")[0] == ("groq", settings.groq_worker_model)
+    assert [m.model_name for m in llm.get_fallback_models("supervisor")][:2] == [settings.groq_worker_model,
+                                                                                 "qwen/qwen3.8-27b"]
+
+
+def test_offline_mode_never_calls_cloud_models(monkeypatch):
+    from app import llm
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "supervisor_provider", "offline")
+    monkeypatch.setattr(settings, "worker_provider", "offline")
+    monkeypatch.setattr(settings, "fallback_provider", "")
+    monkeypatch.setattr(settings, "groq_api_key", "test-key")
+    assert llm.candidates("supervisor") == [("offline", "rules")]
+
+
+def test_quota_cooldown_parsing():
+    from app.llm import QUOTA_HINT, cooldown_seconds
+
+    assert cooldown_seconds("429 ... Please try again in 14m24s.") == 14 * 60 + 24
+    assert cooldown_seconds("Rate limit ... try again in 2.5s") == 5.0
+    assert cooldown_seconds("Rate limit ... try again in 1h2m3s") == 3723
+    assert cooldown_seconds("quota exceeded for requests per day") == 3600
+    assert QUOTA_HINT.search("Error code: 429 - Rate limit reached") and not QUOTA_HINT.search("400 bad request")
+
+
+def test_blocked_model_moves_to_the_back_and_is_recorded(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from langchain_core.messages import HumanMessage
+
+    from app import llm
+    from app.db import ModelCall, SessionLocal
+
+    monkeypatch.setattr(llm, "candidates", lambda role: [("offline", "a"), ("offline", "b")])
+    monkeypatch.setattr(llm, "label", lambda p, m: f"test · {m}")
+    with SessionLocal.begin() as s:
+        s.add(ModelCall(role="supervisor", model="test · a", ok=False, error="429",
+                        blocked_until=datetime.now(timezone.utc) + timedelta(minutes=5)))
+    assert "test · a" in llm.blocked_models()
+    chain = llm.build_chain("reflector", lambda m: m)
+    chain.invoke([HumanMessage(content="TASK: x\n\nTRANSCRIPT:\n[writer] y\n\nFINAL ANSWER:\ny")])
+    with SessionLocal() as s:
+        last = s.query(ModelCall).order_by(ModelCall.id.desc()).first()
+    assert last.model == "test · b" and last.ok   # the unblocked model served the call
+
 
 
 def test_already_sent_recipients_are_detected():
@@ -283,3 +334,57 @@ def test_rate_limit_errors_are_explained():
     msg = friendly_error(OpenAIRateLimitError("Error code: 429 - Rate limit reached ... Please try again in 14m24s."))
     assert "quota is used up" in msg and "14m24s" in msg and "FALLBACK_PROVIDER" in msg
     assert friendly_error(ValueError("boom")) == "ValueError: boom"
+
+
+def test_waits_for_per_minute_limits_but_not_daily_ones(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    import pytest
+    from langchain_core.runnables import RunnableLambda
+
+    from app import llm
+
+    calls, slept = [], []
+    monkeypatch.setattr(llm.time, "sleep", lambda s: slept.append(s))
+
+    def flaky(_):
+        calls.append(1)
+        if len(calls) < 2:
+            raise RuntimeError("Error code: 429 - Rate limit reached ... requests per minute")
+        return "ok"
+
+    soon = {"groq · m": datetime.now(timezone.utc) + timedelta(seconds=20)}
+    monkeypatch.setattr(llm, "blocked_models", lambda: soon)
+    assert llm._invoke_waiting(RunnableLambda(flaky), "x", None) == "ok" and len(slept) == 1
+
+    later = {"groq · m": datetime.now(timezone.utc) + timedelta(hours=3)}
+    monkeypatch.setattr(llm, "blocked_models", lambda: later)
+    calls.clear()
+    with pytest.raises(RuntimeError):
+        llm._invoke_waiting(RunnableLambda(flaky), "x", None)
+
+
+def test_busy_provider_rests_for_a_minute():
+    from datetime import datetime, timezone
+
+    from app import llm
+    from app.db import ModelCall, SessionLocal
+
+    llm._record("critic", "gemini · busy-model", False, "Error code: 503 - model is experiencing high demand", None)
+    with SessionLocal() as s:
+        row = s.query(ModelCall).filter_by(model="gemini · busy-model").one()
+    until = row.blocked_until if row.blocked_until.tzinfo else row.blocked_until.replace(tzinfo=timezone.utc)
+    assert 30 < (until - datetime.now(timezone.utc)).total_seconds() <= 60
+
+
+def test_gemini_gets_tool_history_as_text():
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+
+    from app.llm import tool_turns_as_text
+
+    msgs = [SystemMessage(content="sys"), HumanMessage(content="task"),
+            AIMessage(content="", tool_calls=[{"name": "calculator", "args": {"expression": "6*7"}, "id": "c1"}]),
+            ToolMessage(content="42", tool_call_id="c1", name="calculator")]
+    out = tool_turns_as_text(msgs)
+    assert [type(m).__name__ for m in out] == ["SystemMessage", "HumanMessage", "HumanMessage"]
+    assert "calculator" in out[-1].content and "42" in out[-1].content

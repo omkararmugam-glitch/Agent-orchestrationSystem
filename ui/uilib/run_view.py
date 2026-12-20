@@ -62,6 +62,13 @@ def _render(run: dict, key: str) -> None:
     if run.get("error"):
         st.error(run["error"], icon="❌")
 
+    used = run.get("models") or {}
+    if used:
+        parts = [f"`{name}` ×{u['calls']}" for name, u in sorted(used.items(), key=lambda kv: -kv[1]["calls"]) if u["calls"]]
+        hit = [name for name, u in used.items() if u["errors"]]
+        st.caption("🤖 Models used: " + (" · ".join(parts) or "none succeeded") +
+                   (f"  \n⏳ Quota or errors on {', '.join(f'`{h}`' for h in hit)}; the team switched to the next "
+                    "free model." if hit else ""))
     m = st.columns(5)
     workers_used = sum(1 for d in tr.decisions if d["next"] in ("researcher", "analyst", "writer"))
     m[0].metric("Steps", len(tr.decisions), help="Supervisor decisions")
