@@ -76,16 +76,65 @@ def remember(text: str, kind: str = "fact", run_id: str | None = None) -> str:
     return mem_id
 
 
-def recall(query: str, k: int = 4, max_distance: float = 0.85) -> list[dict]:
+# Importance prior per memory kind (Generative Agents uses an LLM-rated 1-10 "poignancy";
+# we use a free, deterministic prior by kind instead of spending an LLM call per memory).
+IMPORTANCE = {"lesson": 0.9, "manual": 0.8, "fact": 0.7, "run_summary": 0.4}
+RECENCY_HALF_LIFE_DAYS = 30.0
+WEIGHTS = {"relevance": 1.0, "recency": 0.25, "importance": 0.25}
+
+
+def _age_days(iso: str | None, now: datetime) -> float:
+    try:
+        t = datetime.fromisoformat(iso) if iso else now
+    except ValueError:
+        return 365.0
+    return max(0.0, (now - t).total_seconds() / 86400)
+
+
+def score(distance: float, meta: dict, now: datetime | None = None) -> float:
+    """Generative-Agents style retrieval score (Park et al., 2023):
+    relevance (cosine similarity) + recency (exponential decay since last access) + importance."""
+    now = now or datetime.now(timezone.utc)
+    relevance = 1.0 - distance
+    last = meta.get("last_accessed") or meta.get("created_at")
+    recency = 0.5 ** (_age_days(last, now) / RECENCY_HALF_LIFE_DAYS)
+    importance = IMPORTANCE.get(meta.get("kind", "fact"), 0.5)
+    return (WEIGHTS["relevance"] * relevance + WEIGHTS["recency"] * recency
+            + WEIGHTS["importance"] * importance)
+
+
+def recall(query: str, k: int = 4, max_distance: float = 0.85, kinds: set[str] | None = None,
+           exclude_kinds: set[str] | None = None) -> list[dict]:
+    """Retrieve memories by semantic similarity, then re-rank by relevance + recency + importance."""
     col = _collection()
-    if col.count() == 0:
+    n = col.count()
+    if n == 0:
         return []
-    res = col.query(query_texts=[query], n_results=min(k, col.count()))
-    out = []
+    where = ({"kind": {"$in": sorted(kinds)}} if kinds
+             else {"kind": {"$nin": sorted(exclude_kinds)}} if exclude_kinds else None)
+    try:
+        res = col.query(query_texts=[query], n_results=min(max(k * 3, 10), n), where=where)
+    except Exception:  # noqa: BLE001  (e.g. no document matches the filter)
+        return []
+    now = datetime.now(timezone.utc)
+    cands = []
     for i, doc, meta, dist in zip(res["ids"][0], res["documents"][0], res["metadatas"][0], res["distances"][0]):
-        if dist <= max_distance:
-            out.append({"id": i, "text": doc, "distance": round(dist, 3), **(meta or {})})
-    return out
+        meta = meta or {}
+        if dist > max_distance:
+            continue
+        cands.append({"id": i, "text": doc, "distance": round(dist, 3), **meta,
+                      "score": round(score(dist, meta, now), 3)})
+    cands.sort(key=lambda c: c["score"], reverse=True)
+    top = cands[:k]
+    if top:  # refresh "last accessed" so frequently useful memories stay fresh
+        stamp = now.isoformat()
+        try:
+            col.update(ids=[c["id"] for c in top],
+                       metadatas=[{kk: v for kk, v in c.items() if kk not in ("id", "text", "distance", "score")}
+                                  | {"last_accessed": stamp} for c in top])
+        except Exception:  # noqa: BLE001  (best effort)
+            pass
+    return top
 
 
 def forget(mem_id: str) -> None:

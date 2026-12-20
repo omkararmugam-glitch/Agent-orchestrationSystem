@@ -34,8 +34,45 @@ class OfflineChatModel(BaseChatModel):
         return self
 
     def _generate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs) -> ChatResult:
-        fn = self._supervisor if self.role == "supervisor" else self._worker
+        fn = {"supervisor": self._supervisor, "planner": self._planner, "critic": self._critic,
+              "reflector": self._reflector}.get(self.role, self._worker)
         return ChatResult(generations=[ChatGeneration(message=fn(messages))])
+
+    # ------------------------------------------------------------ planner / critic / reflector
+    @staticmethod
+    def _task(messages: list[BaseMessage]) -> str:
+        text = next(m.content for m in reversed(messages) if isinstance(m, HumanMessage))
+        m = re.search(r"TASK: (.*?)(?:\n\n|\Z)", text, re.S)
+        return m.group(1).strip() if m else text
+
+    def _planner(self, messages: list[BaseMessage]) -> AIMessage:
+        task = self._task(messages)
+        low = task.lower()
+        steps = []
+        if any(w in low for w in SENSITIVE_WORDS):
+            steps.append("Human operator: confirm the request is approved and give constraints.")
+        steps.append("Researcher: gather relevant facts from memory and the web.")
+        if MATH.search(task):
+            steps.append("Analyst: compute the numbers with the calculator.")
+        steps.append("Writer: produce the final deliverable.")
+        return AIMessage(content="\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)))
+
+    def _critic(self, messages: list[BaseMessage]) -> AIMessage:
+        text = messages[-1].content
+        answer = text.split("PROPOSED FINAL ANSWER:", 1)[-1].rsplit("JSON only.", 1)[0].strip()
+        if not answer or answer == "No answer produced.":
+            return AIMessage(content=json.dumps({"verdict": "revise", "issues": "The answer is empty.",
+                                                 "suggestion": "Ask the writer to produce the deliverable."}))
+        return AIMessage(content=json.dumps({"verdict": "pass", "issues": "", "suggestion": ""}))
+
+    def _reflector(self, messages: list[BaseMessage]) -> AIMessage:
+        text = messages[-1].content
+        task = self._task(messages)
+        route = []
+        for who in re.findall(r"^\[(researcher|analyst|writer|human_operator|critic)\] ", text, re.M):
+            if not route or route[-1] != who:
+                route.append(who)
+        return AIMessage(content=f"When a task resembles '{task[:80]}', the route {' -> '.join(route) or 'n/a'} worked.")
 
     # ------------------------------------------------------------ supervisor
     def _supervisor(self, messages: list[BaseMessage]) -> AIMessage:

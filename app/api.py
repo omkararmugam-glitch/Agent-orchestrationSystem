@@ -13,7 +13,7 @@ from app.config import settings
 from app.db import Escalation, OutboxEmail, Run, SessionLocal, init_db
 from app.worker import resume_agents, run_agents
 
-app = FastAPI(title="Agent Orchestration System", version="1.0")
+app = FastAPI(title="Agent Orchestration System", version="1.1")
 init_db()
 
 

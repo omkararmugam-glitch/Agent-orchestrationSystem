@@ -38,11 +38,22 @@ class Settings:
 
     groq_api_key: str = field(default_factory=lambda: _env("GROQ_API_KEY"))
     groq_base_url: str = field(default_factory=lambda: _env("GROQ_BASE_URL", "https://api.groq.com/openai/v1"))
-    groq_supervisor_model: str = field(default_factory=lambda: _env("GROQ_SUPERVISOR_MODEL", "llama-3.3-70b-versatile"))
-    groq_worker_model: str = field(default_factory=lambda: _env("GROQ_WORKER_MODEL", "llama-3.1-8b-instant"))
+    groq_supervisor_model: str = field(default_factory=lambda: _env("GROQ_SUPERVISOR_MODEL", "openai/gpt-oss-120b"))
+    groq_worker_model: str = field(default_factory=lambda: _env("GROQ_WORKER_MODEL", "openai/gpt-oss-20b"))
+
+    # Other free, no-credit-card, OpenAI-compatible providers
+    openrouter_api_key: str = field(default_factory=lambda: _env("OPENROUTER_API_KEY"))
+    openrouter_supervisor_model: str = field(default_factory=lambda: _env("OPENROUTER_SUPERVISOR_MODEL", "openai/gpt-oss-120b:free"))
+    openrouter_worker_model: str = field(default_factory=lambda: _env("OPENROUTER_WORKER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"))
+    gemini_api_key: str = field(default_factory=lambda: _env("GEMINI_API_KEY"))
+    gemini_supervisor_model: str = field(default_factory=lambda: _env("GEMINI_SUPERVISOR_MODEL", "gemini-3.8-flash"))
+    gemini_worker_model: str = field(default_factory=lambda: _env("GEMINI_WORKER_MODEL", "gemini-3.8-flash"))
+    cerebras_api_key: str = field(default_factory=lambda: _env("CEREBRAS_API_KEY"))
+    cerebras_supervisor_model: str = field(default_factory=lambda: _env("CEREBRAS_SUPERVISOR_MODEL", "gpt-oss-120b"))
+    cerebras_worker_model: str = field(default_factory=lambda: _env("CEREBRAS_WORKER_MODEL", "qwen-3.8-27b"))
 
     ollama_base_url: str = field(default_factory=lambda: _env("OLLAMA_BASE_URL", "http://localhost:11434"))
-    ollama_model: str = field(default_factory=lambda: _env("OLLAMA_MODEL", "qwen2.5:7b"))
+    ollama_model: str = field(default_factory=lambda: _env("OLLAMA_MODEL", "qwen3:8b"))
     ollama_embed_model: str = field(default_factory=lambda: _env("OLLAMA_EMBED_MODEL"))
 
     database_url: str = field(default_factory=lambda: _env("DATABASE_URL", f"sqlite:///{DATA_DIR / 'app.db'}"))
@@ -52,6 +63,12 @@ class Settings:
 
     redis_url: str = field(default_factory=lambda: _env("REDIS_URL"))
     max_supervisor_steps: int = field(default_factory=lambda: int(_env("MAX_SUPERVISOR_STEPS", "12")))
+    # Research-backed reasoning features (see RESEARCH.md)
+    planning_enabled: bool = field(default_factory=lambda: _env("PLANNING_ENABLED", "true").lower() == "true")
+    critic_enabled: bool = field(default_factory=lambda: _env("CRITIC_ENABLED", "true").lower() == "true")
+    max_revisions: int = field(default_factory=lambda: int(_env("MAX_REVISIONS", "2")))
+    reflection_enabled: bool = field(default_factory=lambda: _env("REFLECTION_ENABLED", "true").lower() == "true")
+    transcript_char_budget: int = field(default_factory=lambda: int(_env("TRANSCRIPT_CHAR_BUDGET", "12000")))
     sensitive_tools: set[str] = field(
         default_factory=lambda: {t.strip() for t in _env("SENSITIVE_TOOLS", "send_email,delete_memory").split(",") if t.strip()}
     )
