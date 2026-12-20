@@ -42,3 +42,24 @@ These were tested on **qwen2.5:3b via Ollama** on a 4-core CPU with no GPU, usin
 | `Issue a refund of 40 dollars for order 1234` | Looped through the researcher to the 12-step budget, then writer ↔ human ping-pong. Never asked for sign-off. Then crashed in a new code path. | The risk gate now asks for sign-off before any work. There is no order or payment tool, so the model keeps asking the human for order details. `MAX_HUMAN_QUESTIONS` (default 3) now caps that. A real refund needs a refund tool. |
 
 Lesson: a 3B model can drive the graph, but most of the quality comes from deterministic guards around it. Use a ≥7B local model or a free cloud model (GPT-OSS 120B on Groq or Cerebras) for real work.
+
+## Eval: before/after the tools, refunds and routing upgrade (PR 6)
+
+Groq free tier (GPT-OSS 120B/20B), with Gemini as the fallback, December 2026. The seconds include waits for Groq's per-minute limits, so they are noisy. Raw results are in `evals/results/`.
+
+| task | category | before (main) | after (this PR) |
+|---|---|---|---|
+| shop_tax | multi-step math | ✅ 1.00 · 18s | ✅ 1.00 · 64s |
+| compound_interest | multi-step math | ✅ 1.00 · 78s | ✅ 1.00 · 35s |
+| plan_compare | reasoning | ✅ 1.00 · 21s | ✅ 1.00 · 28s |
+| date_span | reasoning | ✅ 1.00 · 13s | ✅ 1.00 · 23s |
+| memory_multihop | memory | ✅ 1.00 · 13s | ✅ 1.00 · 29s |
+| email_summary | tool + approval | ✅ 1.00 · 52s | ✅ 1.00 · 49s |
+| refund_ok | payments + escalation | ❌ 0.40 · 11s | ✅ 1.00 · 30s |
+| refund_policy | payments + escalation | ❌ 0.75 · 53s | ✅ 1.00 · 34s |
+| ambiguous_booking | escalation | ✅ 1.00 · 4s | ✅ 1.00 · 6s |
+| paper_author | research (web) | ✅ 1.00 · 12s | ✅ 1.00 · 10s |
+| capital_fact | research (web) | ✅ 1.00 · 84s | ✅ 1.00 · 13s |
+| **total** | | **9/11** (mean 0.923) | **11/11** (mean 1.0) |
+
+Only the refund tasks changed. Before, the agents had no order system, so they could only *say* they would refund. Now they look the order up, the human approves, and the refund is recorded. The over-age order is refused by policy before anyone is asked. On Groq's strongest free models every other task already passed. **The set is now saturated**, so the next step is a harder tier of tasks (longer research chains, conflicting sources, multi-constraint planning) to keep measuring progress.
