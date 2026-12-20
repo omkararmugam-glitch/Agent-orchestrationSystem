@@ -11,11 +11,13 @@ from sqlalchemy import func, select
 from app import vector_memory
 from app.agents import WORKERS
 from app.config import settings
-from app.db import Escalation, ModelCall, OutboxEmail, Run, SessionLocal, init_db
+from app.db import Escalation, ModelCall, OutboxEmail, Order, Refund, Run, SessionLocal, init_db
+from app.payments import seed_demo_orders
 from app.worker import resume_agents, run_agents
 
 app = FastAPI(title="Agent Orchestration System", version="1.1")
 init_db()
+seed_demo_orders()
 
 
 def _enqueue(task, *args):
@@ -256,3 +258,18 @@ def outbox():
         return [{"id": o.id, "run_id": o.run_id, "to": o.to, "subject": o.subject, "body": o.body,
                  "created_at": o.created_at.isoformat()}
                 for o in s.scalars(select(OutboxEmail).order_by(OutboxEmail.id.desc()))]
+
+
+@app.get("/orders")
+def orders():
+    from app import payments
+
+    with SessionLocal() as s:
+        ids = [o.id for o in s.scalars(select(Order).order_by(Order.created_at.desc()))]
+    return [payments.lookup(i) for i in ids]
+
+
+@app.get("/refunds")
+def refunds():
+    with SessionLocal() as s:
+        return [r.to_dict() for r in s.scalars(select(Refund).order_by(Refund.id.desc()))]

@@ -48,6 +48,7 @@ class State(TypedDict, total=False):
     plan: str            # Plan-and-Solve plan written before delegation starts
     draft: str           # answer proposed by the supervisor, awaiting the critic
     revisions: int       # how many times the critic sent the answer back
+    difficulty: str      # "easy" | "hard", rated by the planner; drives model routing
     evidence: Annotated[list[str], operator.add]  # every tool result of the run, for the grounding check
 
 
@@ -92,9 +93,33 @@ def _prepare(model, tools=None, json_mode: bool = False):
     return model
 
 
-def _model(role: str, tools=None, json_mode: bool = False):
+def _model(role: str, tools=None, json_mode: bool = False, tier: str | None = None):
     """The role's model, falling back across every free model and provider (see app/llm.py)."""
-    return build_chain(role, lambda m: _prepare(m, tools, json_mode))
+    return build_chain(role, lambda m: _prepare(m, tools, json_mode), tier)
+
+
+def tier_for(role: str, state: dict) -> str | None:
+    """Difficulty-aware routing (RouteLLM, Ong et al. 2024; FrugalGPT): spend the strongest free model
+    where the reasoning is hard and save quota on easy steps. None = the role's default tier."""
+    if not settings.routing_enabled:
+        return None
+    hard = state.get("difficulty") == "hard"
+    if role in ("analyst", "writer", "critic"):
+        return "strong" if hard else "light"
+    if role == "reflector":
+        return "light"
+    return None
+
+
+DIFFICULTY = re.compile(r"(?im)^\W*difficulty\W*:\W*(easy|hard)\b.*$")
+
+
+def split_difficulty(plan: str) -> tuple[str, str]:
+    """(plan without the DIFFICULTY line, 'easy' | 'hard'). Falls back to the plan's length."""
+    m = DIFFICULTY.search(plan or "")
+    steps = len(re.findall(r"(?m)^\s*\d+[.)]", plan or ""))
+    level = m.group(1).lower() if m else ("hard" if steps >= 3 else "easy")
+    return DIFFICULTY.sub("", plan or "").strip(), level
 
 
 _DECODER = json.JSONDecoder()
@@ -191,7 +216,8 @@ Team members:
 Lessons learned from earlier runs:
 {lessons}
 
-Reply with the numbered plan only."""
+Reply with the numbered plan only, then one last line: "DIFFICULTY: easy" if one or two simple steps answer \
+the task, or "DIFFICULTY: hard" if it needs several dependent steps, careful multi-step reasoning or research."""
 
 CRITIC_PROMPT = """You are the Critic of a multi-agent team (Self-Refine / LLM-as-a-judge).
 Check the proposed final answer against the user's task and the team transcript. Look for: \
@@ -267,8 +293,9 @@ def _workers_text() -> str:
 def planner_node(state: State) -> dict:
     prompt = [SystemMessage(content=PLANNER_PROMPT.format(workers=_workers_text(), lessons=_bullets(state.get("lessons")))),
               HumanMessage(content=f"TASK: {state['task']}")]
-    plan = text_of(_model("planner").invoke(prompt)) or "(no plan)"
-    return {"plan": plan, "messages": [AIMessage(content=f"Plan:\n{plan}", name="planner")]}
+    plan, level = split_difficulty(text_of(_model("planner").invoke(prompt)) or "(no plan)")
+    return {"plan": plan, "difficulty": level,
+            "messages": [AIMessage(content=f"Plan ({level}):\n{plan}", name="planner")]}
 
 
 def supervisor_node(state: State) -> dict:
@@ -398,6 +425,8 @@ def tool_allowed(tool_name: str, task: str) -> bool:
         return bool(re.search(r"\b(e-?mail|mail)\b", low))
     if tool_name == "delete_memory":
         return bool(re.search(r"\b(delete|forget|remove)\b", low)) and "memor" in low
+    if tool_name == "issue_refund":
+        return "refund" in low
     return True
 
 
@@ -449,7 +478,8 @@ def make_worker_node(name: str):
         try:
             # Tools stay bound even after the round limit: hosted APIs (Groq) reject a reply that calls a tool
             # when none are offered, and reasoning models (gpt-oss) sometimes call one anyway.
-            reply = _model(name, allowed or None).invoke([system, context, *compact_scratch(scratch)])
+            reply = _model(name, allowed or None, tier=tier_for(name, state)).invoke(
+                [system, context, *compact_scratch(scratch)])
             if getattr(reply, "tool_calls", None) and rounds < MAX_TOOL_ROUNDS:
                 return {"scratch": [reply]}
             text = _clean_worker_output(text_of(reply))
@@ -459,7 +489,7 @@ def make_worker_node(name: str):
             nudge = HumanMessage(content="Reply now with your result as plain text. Do not call any tools.")
             try:
                 text = _clean_worker_output(text_of(
-                    _model(name).invoke([system, context, *flatten_scratch(scratch), nudge])))
+                    _model(name, tier=tier_for(name, state)).invoke([system, context, *flatten_scratch(scratch), nudge])))
             except Exception as e:  # noqa: BLE001
                 if not any(isinstance(m, ToolMessage) for m in scratch):
                     raise error or e  # nothing to salvage (e.g. every free quota is used up): fail visibly
@@ -509,8 +539,19 @@ CJK = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]")
 
 
 def tool_call_problem(call: dict) -> str | None:
-    """Catch an email body the model cut off mid-sentence (seen with some free models, whose tool
-    arguments stop at ~1,000 characters), so the human never has to approve half an email."""
+    """Problems found before a human is asked to approve a call: a refund the policy forbids (no point asking),
+    or an email body the model cut off mid-sentence (seen with some free models, whose tool arguments stop
+    at ~1,000 characters), so the human never has to approve half an email."""
+    if call["name"] == "issue_refund":
+        from app.payments import check_refund
+
+        args = call.get("args", {})
+        try:
+            amount = float(str(args.get("amount", "")).replace("$", "").replace(",", ""))
+        except ValueError:
+            return "issue_refund NOT done: the amount is not a number. Call it again with a numeric amount."
+        _, problem = check_refund(str(args.get("order_id", "")), amount)
+        return f"issue_refund NOT done. {problem}" if problem else None
     if call["name"] != "send_email":
         return None
     body = str(call.get("args", {}).get("body", "")).rstrip()
@@ -613,7 +654,7 @@ def critic_node(state: State) -> dict:
                                    f"PROPOSED FINAL ANSWER:\n{answer}\n\n"
                                    "Your verdict as a JSON object only.")]
     try:
-        verdict = parse_verdict(text_of(_model("critic", json_mode=True).invoke(prompt)))
+        verdict = parse_verdict(text_of(_model("critic", json_mode=True, tier=tier_for("critic", state)).invoke(prompt)))
     except Exception as e:  # noqa: BLE001  (a failing critic must never sink a finished run)
         verdict = {"verdict": "pass", "issues": f"critic unavailable: {e}"}
     if verdict["verdict"] == "revise":
@@ -643,7 +684,7 @@ def finish_node(state: State, config: RunnableConfig) -> dict:
             prompt = [SystemMessage(content=REFLECTOR_PROMPT),
                       HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\n"
                                            f"FINAL ANSWER:\n{answer[:2000]}")]
-            lesson = text_of(_model("reflector").invoke(prompt))
+            lesson = text_of(_model("reflector", tier=tier_for("reflector", state)).invoke(prompt))
             if lesson:
                 vector_memory.remember(lesson[:600], kind="lesson", run_id=run_id)
         except Exception:  # noqa: BLE001  (lessons are a bonus, never fail the run over one)

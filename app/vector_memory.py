@@ -1,4 +1,4 @@
-"""Long-term semantic memory in ChromaDB.
+"""Long-term semantic memory: ChromaDB, or the SQL database (Postgres) for hosts with no persistent disk.
 
 Embeddings are free: either a built-in hashing embedder (no downloads, no API)
 or a local Ollama embedding model if OLLAMA_EMBED_MODEL is set.
@@ -59,14 +59,136 @@ def _embedding_function():
     return HashEmbedding()
 
 
+class ChromaStore:
+    """ChromaDB (embedded files under ./data, or a Chroma server via CHROMA_HOST)."""
+
+    def __init__(self):
+        if settings.chroma_host:
+            client = chromadb.HttpClient(host=settings.chroma_host, port=settings.chroma_port)
+        else:
+            client = chromadb.PersistentClient(path=settings.chroma_path)
+        self.col = client.get_or_create_collection("agent_memory", embedding_function=_embedding_function(),
+                                                   metadata={"hnsw:space": "cosine"})
+
+    def count(self) -> int:
+        return self.col.count()
+
+    def add(self, mem_id: str, text: str, meta: dict) -> None:
+        self.col.add(ids=[mem_id], documents=[text], metadatas=[meta])
+
+    def ids_with(self, key: str, kind: str) -> list[str]:
+        return self.col.get(where={"$and": [{"key": key}, {"kind": kind}]})["ids"]
+
+    def delete(self, ids: list[str]) -> None:
+        self.col.delete(ids=ids)
+
+    def query(self, text: str, n: int, kinds=None, exclude_kinds=None) -> list[tuple[str, str, dict, float]]:
+        where = ({"kind": {"$in": sorted(kinds)}} if kinds
+                 else {"kind": {"$nin": sorted(exclude_kinds)}} if exclude_kinds else None)
+        res = self.col.query(query_texts=[text], n_results=min(n, self.count()), where=where)
+        return list(zip(res["ids"][0], res["documents"][0], [m or {} for m in res["metadatas"][0]], res["distances"][0]))
+
+    def touch(self, items: list[tuple[str, dict]]) -> None:
+        self.col.update(ids=[i for i, _ in items], metadatas=[m for _, m in items])
+
+    def all(self, limit: int) -> list[tuple[str, str, dict]]:
+        res = self.col.get(limit=limit)
+        return list(zip(res["ids"], res["documents"], [m or {} for m in res["metadatas"]]))
+
+
+class SqlStore:
+    """Memories in the app's SQL database (a `memories` table), with embeddings stored as JSON and cosine
+    similarity computed in Python. With a free hosted Postgres (Neon, Supabase…) as DATABASE_URL, memory
+    survives restarts of hosts that wipe local files, such as Streamlit Community Cloud."""
+
+    def __init__(self):
+        from app.db import init_db
+
+        init_db()
+        self.embed = _embedding_function()
+
+    def count(self) -> int:
+        from sqlalchemy import func, select
+
+        from app.db import Memory, SessionLocal
+
+        with SessionLocal() as s:
+            return s.scalar(select(func.count()).select_from(Memory)) or 0
+
+    def add(self, mem_id: str, text: str, meta: dict) -> None:
+        from app.db import Memory, SessionLocal
+
+        with SessionLocal.begin() as s:
+            s.add(Memory(id=mem_id, text=text, kind=meta.get("kind", "fact"), run_id=meta.get("run_id", ""),
+                         key=meta.get("key", ""), created_at=meta.get("created_at", ""),
+                         embedding=[round(float(v), 5) for v in self.embed([text])[0]]))
+
+    def ids_with(self, key: str, kind: str) -> list[str]:
+        from sqlalchemy import select
+
+        from app.db import Memory, SessionLocal
+
+        with SessionLocal() as s:
+            return list(s.scalars(select(Memory.id).where(Memory.key == key, Memory.kind == kind)))
+
+    def delete(self, ids: list[str]) -> None:
+        from sqlalchemy import delete
+
+        from app.db import Memory, SessionLocal
+
+        with SessionLocal.begin() as s:
+            s.execute(delete(Memory).where(Memory.id.in_(ids)))
+
+    def query(self, text: str, n: int, kinds=None, exclude_kinds=None) -> list[tuple[str, str, dict, float]]:
+        from sqlalchemy import select
+
+        from app.db import Memory, SessionLocal
+
+        q = select(Memory)
+        if kinds:
+            q = q.where(Memory.kind.in_(sorted(kinds)))
+        elif exclude_kinds:
+            q = q.where(Memory.kind.not_in(sorted(exclude_kinds)))
+        qv = [float(v) for v in self.embed([text])[0]]
+        qn = math.sqrt(sum(v * v for v in qv)) or 1.0
+        out = []
+        with SessionLocal() as s:
+            for m in s.scalars(q):
+                ev = m.embedding or []
+                en = math.sqrt(sum(v * v for v in ev)) or 1.0
+                sim = sum(a * b for a, b in zip(qv, ev)) / (qn * en)
+                out.append((m.id, m.text, m.meta(), 1.0 - sim))
+        out.sort(key=lambda r: r[3])
+        return out[:n]
+
+    def touch(self, items: list[tuple[str, dict]]) -> None:
+        from app.db import Memory, SessionLocal
+
+        with SessionLocal.begin() as s:
+            for mem_id, meta in items:
+                m = s.get(Memory, mem_id)
+                if m is not None:
+                    m.last_accessed = meta.get("last_accessed", "")
+
+    def all(self, limit: int) -> list[tuple[str, str, dict]]:
+        from sqlalchemy import select
+
+        from app.db import Memory, SessionLocal
+
+        with SessionLocal() as s:
+            return [(m.id, m.text, m.meta()) for m in s.scalars(select(Memory).order_by(Memory.created_at.desc()).limit(limit))]
+
+
+def backend_name() -> str:
+    b = settings.memory_backend
+    if b == "auto":
+        return "sql" if settings.uses_postgres and not settings.chroma_host else "chroma"
+    return b
+
+
 @lru_cache
-def _collection():
-    if settings.chroma_host:
-        client = chromadb.HttpClient(host=settings.chroma_host, port=settings.chroma_port)
-    else:
-        client = chromadb.PersistentClient(path=settings.chroma_path)
-    return client.get_or_create_collection("agent_memory", embedding_function=_embedding_function(),
-                                           metadata={"hnsw:space": "cosine"})
+def _store():
+    return SqlStore() if backend_name() == "sql" else ChromaStore()
 
 
 def _key(text: str) -> str:
@@ -78,18 +200,17 @@ def _key(text: str) -> str:
 def remember(text: str, kind: str = "fact", run_id: str | None = None) -> str:
     """Store a memory. The same fact, or a newer summary of the same task, replaces the older copy
     instead of piling up duplicates that crowd out other memories at recall time."""
-    col = _collection()
+    store = _store()
     key = _key(text)
     try:
-        old = col.get(where={"$and": [{"key": key}, {"kind": kind}]})
-        if old["ids"]:
-            col.delete(ids=old["ids"])
+        old = store.ids_with(key, kind)
+        if old:
+            store.delete(old)
     except Exception:  # noqa: BLE001  (best effort)
         pass
     mem_id = uuid.uuid4().hex[:12]
-    col.add(ids=[mem_id], documents=[text],
-            metadatas=[{"kind": kind, "run_id": run_id or "", "key": key,
-                        "created_at": datetime.now(timezone.utc).isoformat()}])
+    store.add(mem_id, text, {"kind": kind, "run_id": run_id or "", "key": key,
+                             "created_at": datetime.now(timezone.utc).isoformat()})
     return mem_id
 
 
@@ -123,20 +244,17 @@ def score(distance: float, meta: dict, now: datetime | None = None) -> float:
 def recall(query: str, k: int = 4, max_distance: float = 0.85, kinds: set[str] | None = None,
            exclude_kinds: set[str] | None = None) -> list[dict]:
     """Retrieve memories by semantic similarity, then re-rank by relevance + recency + importance."""
-    col = _collection()
-    n = col.count()
+    store = _store()
+    n = store.count()
     if n == 0:
         return []
-    where = ({"kind": {"$in": sorted(kinds)}} if kinds
-             else {"kind": {"$nin": sorted(exclude_kinds)}} if exclude_kinds else None)
     try:
-        res = col.query(query_texts=[query], n_results=min(max(k * 3, 10), n), where=where)
+        rows = store.query(query, min(max(k * 3, 10), n), kinds=kinds, exclude_kinds=exclude_kinds)
     except Exception:  # noqa: BLE001  (e.g. no document matches the filter)
         return []
     now = datetime.now(timezone.utc)
     cands = []
-    for i, doc, meta, dist in zip(res["ids"][0], res["documents"][0], res["metadatas"][0], res["distances"][0]):
-        meta = meta or {}
+    for i, doc, meta, dist in rows:
         if dist > max_distance:
             continue
         cands.append({"id": i, "text": doc, "distance": round(dist, 3), **meta,
@@ -152,18 +270,16 @@ def recall(query: str, k: int = 4, max_distance: float = 0.85, kinds: set[str] |
     if top:  # refresh "last accessed" so frequently useful memories stay fresh
         stamp = now.isoformat()
         try:
-            col.update(ids=[c["id"] for c in top],
-                       metadatas=[{kk: v for kk, v in c.items() if kk not in ("id", "text", "distance", "score")}
-                                  | {"last_accessed": stamp} for c in top])
+            store.touch([(c["id"], {kk: v for kk, v in c.items() if kk not in ("id", "text", "distance", "score")}
+                          | {"last_accessed": stamp}) for c in top])
         except Exception:  # noqa: BLE001  (best effort)
             pass
     return top
 
 
 def forget(mem_id: str) -> None:
-    _collection().delete(ids=[mem_id])
+    _store().delete([mem_id])
 
 
 def list_memories(limit: int = 100) -> list[dict]:
-    res = _collection().get(limit=limit)
-    return [{"id": i, "text": d, **(m or {})} for i, d, m in zip(res["ids"], res["documents"], res["metadatas"])]
+    return [{"id": i, "text": d, **m} for i, d, m in _store().all(limit)]

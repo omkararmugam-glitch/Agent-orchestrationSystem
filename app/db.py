@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, create_engine, select
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from app.config import settings
@@ -89,6 +89,55 @@ class OutboxEmail(Base):
     subject: Mapped[str] = mapped_column(String(255))
     body: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class Order(Base):
+    """Demo order book for the refund/payment tools (a stand-in for a real shop or payment system)."""
+    __tablename__ = "orders"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    customer: Mapped[str] = mapped_column(String(255))
+    item: Mapped[str] = mapped_column(String(255), default="")
+    amount: Mapped[float] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(32), default="delivered")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "customer": self.customer, "item": self.item, "amount": self.amount,
+                "status": self.status, "created_at": self.created_at.isoformat()}
+
+
+class Refund(Base):
+    """Refunds issued by the agents (demo ledger: no real money moves)."""
+    __tablename__ = "refunds"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    order_id: Mapped[str] = mapped_column(String(32), index=True)
+    amount: Mapped[float] = mapped_column(Float)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "run_id": self.run_id, "order_id": self.order_id, "amount": self.amount,
+                "reason": self.reason, "created_at": self.created_at.isoformat()}
+
+
+class Memory(Base):
+    """Long-term memories when MEMORY_BACKEND is sql (see app/vector_memory.SqlStore)."""
+    __tablename__ = "memories"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    text: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    run_id: Mapped[str] = mapped_column(String(32), default="")
+    key: Mapped[str] = mapped_column(String(64), index=True, default="")
+    created_at: Mapped[str] = mapped_column(String(40), default="")
+    last_accessed: Mapped[str] = mapped_column(String(40), default="")
+    embedding: Mapped[list] = mapped_column(JSON)
+
+    def meta(self) -> dict:
+        d = {"kind": self.kind, "run_id": self.run_id, "key": self.key, "created_at": self.created_at}
+        if self.last_accessed:
+            d["last_accessed"] = self.last_accessed
+        return d
 
 
 class ModelCall(Base):

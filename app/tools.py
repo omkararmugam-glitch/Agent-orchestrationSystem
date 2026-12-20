@@ -109,6 +109,104 @@ def arxiv_search(query: str, max_results: int = 5) -> str:
         return f"arXiv search failed: {e}"
 
 
+DDG_RESULT = re.compile(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>.*?class="result__snippet"[^>]*>(.*?)</a>', re.S)
+
+
+def _strip_tags(html: str) -> str:
+    import html as html_lib
+
+    return html_lib.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", html))).strip()
+
+
+def parse_ddg_html(page: str) -> list[dict]:
+    """Results from DuckDuckGo's no-JavaScript HTML page: [{title, url, snippet}]."""
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    out = []
+    for href, title, snippet in DDG_RESULT.findall(page):
+        if "uddg=" in href:  # DuckDuckGo wraps links in a redirect
+            href = unquote(parse_qs(urlparse(href).query).get("uddg", [href])[0])
+        if href.startswith("//"):
+            href = "https:" + href
+        out.append({"title": _strip_tags(title), "url": href, "snippet": _strip_tags(snippet)})
+    return out
+
+
+def _tavily(query: str, n: int) -> list[dict]:
+    from app.config import settings
+
+    r = httpx.post("https://api.tavily.com/search", timeout=20, json={
+        "api_key": settings.tavily_api_key, "query": query, "max_results": n})
+    r.raise_for_status()
+    return [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": x.get("content", "")}
+            for x in r.json().get("results", [])]
+
+
+def _ddg(query: str, n: int) -> list[dict]:
+    r = httpx.post("https://html.duckduckgo.com/html/", data={"q": query}, timeout=20,
+                   headers={**_UA, "Referer": "https://html.duckduckgo.com/"})
+    if r.status_code != 200 or "anomaly" in r.text[:5000]:
+        raise RuntimeError(f"DuckDuckGo refused the request (HTTP {r.status_code}); it limits automated "
+                           "searches from some cloud servers")
+    return parse_ddg_html(r.text)[:n]
+
+
+@tool
+def web_search(query: str, max_results: int = 5) -> str:
+    """Search the whole web (free). Returns titles, links and snippets. Use for current events, companies,
+    products, people and anything not on Wikipedia; then fetch_url a result to read it in full."""
+    from app.config import settings
+
+    n = max(1, min(int(max_results), 8))
+    errors = []
+    engines = ([("Tavily", _tavily)] if settings.tavily_api_key else []) + [("DuckDuckGo", _ddg)]
+    for name, fn in engines:
+        try:
+            hits = fn(query, n)
+            if hits:
+                return "\n\n".join(f"## {h['title']}\n{h['url']}\n{h['snippet'][:400]}" for h in hits)[:5000]
+            errors.append(f"{name}: no results")
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{name}: {e}")
+    return ("Web search unavailable (" + "; ".join(errors) + "). Use wikipedia_search or arxiv_search instead.")
+
+
+@tool
+def days_between(start_date: str, end_date: str, count_both_ends: bool = False) -> str:
+    """Number of days between two dates in YYYY-MM-DD format. Set count_both_ends=true to count the
+    first and the last day (e.g. a booking from the 1st to the 3rd covers 3 days)."""
+    from datetime import date
+
+    try:
+        a, b = date.fromisoformat(start_date.strip()), date.fromisoformat(end_date.strip())
+    except ValueError as e:
+        return f"Error: {e}. Use YYYY-MM-DD."
+    d = abs((b - a).days) + (1 if count_both_ends else 0)
+    return f"{d} days ({'counting both ends' if count_both_ends else 'end minus start'}; {a.strftime('%A')} to {b.strftime('%A')})"
+
+
+@tool
+def lookup_order(order_id: str) -> str:
+    """Look up an order in the shop's order system: customer, item, amount, age, and how much is already refunded."""
+    from app import payments
+
+    o = payments.lookup(order_id)
+    if o is None:
+        return f"Order {order_id} not found."
+    return (f"Order {o['id']}: {o['item']} for {o['customer']}, amount {o['amount']:.2f}, placed {o['age_days']} days ago, "
+            f"status {o['status']}, already refunded {o['refunded']:.2f}. "
+            + ("Within" if o["refundable"] else "OUTSIDE") + f" the {payments.settings.refund_window_days}-day refund window.")
+
+
+@tool
+def issue_refund(order_id: str, amount: float, reason: str, config: RunnableConfig) -> str:
+    """Refund money for an order. SENSITIVE: requires human approval, and the refund policy is checked
+    (order must exist, be within the refund window, and not be refunded beyond its amount)."""
+    from app import payments
+
+    return payments.refund(order_id, float(amount), reason, _run_id(config))
+
+
 @tool
 def fetch_url(url: str) -> str:
     """Download a web page and return its visible text (first 4000 characters)."""
@@ -156,5 +254,6 @@ def send_email(to: str, subject: str, body: str, config: RunnableConfig) -> str:
     return f"Email to {to} sent (demo: stored in the outbox). It is done; do not send it again."
 
 
-ALL_TOOLS = {t.name: t for t in [calculator, current_datetime, wikipedia_search, arxiv_search, fetch_url,
+ALL_TOOLS = {t.name: t for t in [calculator, current_datetime, days_between, web_search, wikipedia_search,
+                                 arxiv_search, fetch_url, lookup_order, issue_refund,
                                  search_memory, save_memory, delete_memory, send_email]}

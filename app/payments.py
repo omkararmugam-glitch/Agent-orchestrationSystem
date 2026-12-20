@@ -1,0 +1,88 @@
+"""Demo payments: an order book and a refund ledger the agents can act on.
+
+No real money moves. It lets a run show what *actually happened* (refund issued, refused by policy,
+order not found) instead of the model only describing what it would do. Swap these functions for a
+real payment API (Stripe, Razorpay…) later; the human-approval gate on `issue_refund` stays.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import func, select
+
+from app.config import settings
+from app.db import Order, Refund, SessionLocal
+
+DEMO_ORDERS = [
+    {"id": "A1001", "customer": "maria@example.com", "item": "Ceramic teapot", "amount": 89.99, "days_ago": 5},
+    {"id": "A1002", "customer": "li@example.com", "item": "Standing desk", "amount": 240.00, "days_ago": 75},
+    {"id": "A1003", "customer": "sam@example.com", "item": "Wireless headphones", "amount": 129.50, "days_ago": 12},
+    {"id": "1234", "customer": "alex@example.com", "item": "Running shoes", "amount": 64.00, "days_ago": 9},
+]
+
+
+def _aware(t: datetime) -> datetime:
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def seed_orders(orders: list[dict]) -> None:
+    now = datetime.now(timezone.utc)
+    with SessionLocal.begin() as s:
+        for o in orders:
+            if s.get(Order, o["id"]) is None:
+                s.add(Order(id=o["id"], customer=o["customer"], item=o.get("item", ""), amount=float(o["amount"]),
+                            created_at=now - timedelta(days=o.get("days_ago", 0))))
+
+
+def seed_demo_orders() -> None:
+    """Fill an empty order book with a few demo orders so the refund tools have something to act on."""
+    try:
+        with SessionLocal() as s:
+            if s.scalar(select(func.count()).select_from(Order)):
+                return
+        seed_orders(DEMO_ORDERS)
+    except Exception:  # noqa: BLE001  (never block start-up over demo data)
+        pass
+
+
+def refunded_total(order_id: str) -> float:
+    with SessionLocal() as s:
+        return float(s.scalar(select(func.coalesce(func.sum(Refund.amount), 0.0)).where(Refund.order_id == order_id)))
+
+
+def lookup(order_id: str) -> dict | None:
+    with SessionLocal() as s:
+        o = s.get(Order, order_id.strip().lstrip("#"))
+        if o is None:
+            return None
+        d = o.to_dict()
+    age = (datetime.now(timezone.utc) - _aware(datetime.fromisoformat(d["created_at"]))).days
+    d.update(age_days=age, refunded=refunded_total(d["id"]),
+             refundable=age <= settings.refund_window_days)
+    return d
+
+
+def check_refund(order_id: str, amount: float) -> tuple[dict | None, str | None]:
+    """(order, problem). problem is None when the refund is allowed by policy."""
+    o = lookup(order_id)
+    if o is None:
+        return None, f"Order {order_id} does not exist."
+    if amount <= 0:
+        return o, "The refund amount must be positive."
+    if o["age_days"] > settings.refund_window_days:
+        return o, (f"Refund refused by policy: order {o['id']} is {o['age_days']} days old and refunds are only "
+                   f"allowed within {settings.refund_window_days} days of purchase.")
+    left = round(o["amount"] - o["refunded"], 2)
+    if amount - left > 0.005:
+        return o, f"Refund refused: only {left:.2f} of order {o['id']} ({o['amount']:.2f}) can still be refunded."
+    return o, None
+
+
+def refund(order_id: str, amount: float, reason: str, run_id: str | None) -> str:
+    o, problem = check_refund(order_id, amount)
+    if problem:
+        return problem
+    with SessionLocal.begin() as s:
+        s.add(Refund(run_id=run_id, order_id=o["id"], amount=round(amount, 2), reason=reason))
+    return (f"Refund issued: {amount:.2f} to {o['customer']} for order {o['id']} (demo ledger, no real money moved). "
+            "It is done; do not issue it again.")

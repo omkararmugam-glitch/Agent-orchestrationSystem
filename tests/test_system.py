@@ -45,7 +45,14 @@ def test_human_escalation_question_then_resume():
     with SessionLocal() as s:
         esc = s.query(Escalation).filter_by(run_id=rid).one()
         assert esc.kind == "question"
-    assert resume_run(rid, {"answer": "Yes, approved up to $50"}) == "completed"
+    status = resume_run(rid, {"answer": "Yes, approved up to $50"})
+    if status == "waiting_human":  # the order exists in the demo shop: the refund itself needs approval too
+        with SessionLocal.begin() as s:
+            esc = s.query(Escalation).filter_by(run_id=rid, status="pending").one()
+            assert esc.kind == "tool_approval" and esc.payload["calls"][0]["name"] == "issue_refund"
+            esc.status = "resolved"
+        status = resume_run(rid, {"approved": False, "note": "over the $50 limit"})
+    assert status == "completed"
     assert any(e["node"] == "human" for e in _run(rid)["events"])
 
 
