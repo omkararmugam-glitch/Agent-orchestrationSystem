@@ -124,7 +124,7 @@ def fetch_url(url: str) -> str:
 @tool
 def search_memory(query: str) -> str:
     """Search long-term memory (facts and results from earlier runs) for anything relevant to the query."""
-    hits = vector_memory.recall(query, k=4)
+    hits = vector_memory.recall(query, k=4, exclude_kinds={"lesson"})  # lessons are for the planner/supervisor
     if not hits:
         return "No relevant memories."
     return "\n".join(f"- ({h['id']}) {h['text']}" for h in hits)
@@ -132,7 +132,11 @@ def search_memory(query: str) -> str:
 
 @tool
 def save_memory(fact: str, config: RunnableConfig) -> str:
-    """Save an important, reusable fact to long-term memory so future runs can use it."""
+    """Save an important, reusable fact to long-term memory so future runs can use it.
+    Only save facts that a tool result or the user stated; never save guesses."""
+    if re.search(r"\b(40[0-9]|50[0-9])\b|forbidden|failed|error|could not|couldn't|unable|hypothetical|no relevant",
+                 fact, re.I):
+        return "Not saved: memory is for facts, not tool failures or guesses."
     mem_id = vector_memory.remember(fact, kind="fact", run_id=_run_id(config))
     return f"Saved memory {mem_id}."
 

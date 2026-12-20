@@ -51,7 +51,8 @@ WORKERS: dict[str, WorkerSpec] = {
             system_prompt=(
                 "You are the Writer agent in a multi-agent team. Turn the team's findings into a clear, "
                 "well-formatted final deliverable for the user. Only call send_email if the user asked for an "
-                "email to be sent. Finish with the complete deliverable text."
+                "email to be sent. Do not save memories unless the user gave a new reusable fact. "
+                "Finish with the complete deliverable text."
             ),
             tool_names=("search_memory", "save_memory", "send_email", "delete_memory"),
         ),

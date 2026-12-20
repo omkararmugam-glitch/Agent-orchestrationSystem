@@ -12,6 +12,9 @@ Each upgrade in v1.1 maps to a published result. All of it runs on free models: 
 | **Transcript compaction** | `graph.transcript` | Liu et al., *Lost in the Middle* (TACL 2024), [arXiv:2307.03172](https://arxiv.org/abs/2307.03172) | Models use the middle of long contexts poorly. Once the transcript passes `TRANSCRIPT_CHAR_BUDGET`, older entries are shortened while the task and latest results stay verbatim. This also saves free-tier tokens. |
 | **ReAct workers + grounding** | `agents.py` | Yao et al., *ReAct* (ICLR 2023), [arXiv:2210.03629](https://arxiv.org/abs/2210.03629) | Workers interleave reasoning with tool calls. The researcher must cite tool results and say when it found nothing. |
 | **Strong/cheap model routing** | `llm.STRONG_ROLES` | Chen et al., *FrugalGPT* (2023), [arXiv:2305.05176](https://arxiv.org/abs/2305.05176) | Planner, supervisor, critic and reflector use the strongest free model. Workers use a fast one. A fallback chain covers rate limits. |
+| **Citation grounding check** | `graph.ungrounded_sources` | Gao et al., *Enabling LLMs to Generate Text with Citations* (ALCE, EMNLP 2023), [arXiv:2305.14627](https://arxiv.org/abs/2305.14627) | Every URL, arXiv id or paper title in the answer must appear in a tool result. If one doesn't, the critic asks for a revision without calling an LLM. This was added after a real run where a 3B model invented two papers. |
+| **Loop breaker** | `graph._is_repeat` | Cemri et al. (MAST), above | "Step repetition" is one of MAST's most common failure modes. The same delegation is refused when it repeats right away or for a third time, and so is the same question to the human a second time. |
+| **Least-privilege tools + risk gate** | `graph.tool_allowed`, `graph._needs_signoff` | — | `send_email`/`delete_memory` are only offered when the task asks for them. Tasks with money, legal or deletion keywords get human sign-off before any work, even if the model forgets to ask. |
 | **arXiv tool** | `tools.arxiv_search` | — | The researcher can find and cite papers through the free arXiv API. |
 
 ## Free models (checked December 2026)
@@ -27,3 +30,15 @@ Each upgrade in v1.1 maps to a published result. All of it runs on free models: 
 Limits change often. Check each provider's console. `app/llm.py` refuses `openai`/`anthropic` and any OpenRouter model id that does not end in `:free`.
 
 A good free setup is `SUPERVISOR_PROVIDER=groq`, `WORKER_PROVIDER=cerebras`, `FALLBACK_PROVIDER=gemini,ollama`. It spreads requests over two free quotas and falls back when one is rate-limited.
+
+## Real-model test run (December 2026)
+
+These were tested on **qwen2.5:3b via Ollama** on a 4-core CPU with no GPU, using the same three tasks before and after the fixes.
+
+| Task | Before | After |
+|---|---|---|
+| `What is 15% of 2400, plus 30?` | Correct (390), but the writer tried to send an unrequested email, saved 3 memories, and asked the human to "verify". | Correct (390): analyst → writer → critic, no human step, no email. Repeated `save_memory` calls are skipped as duplicates. About 2 minutes. |
+| `Find recent research papers on Reflexion…` (arXiv unreachable from the sandbox) | Supervisor JSON parsing failed; the human was asked "how should the team proceed?" 5 times; no answer. | First fix: completed, but the writer **invented two papers** and the critic approved them. After the grounding check, the critic rejects invented sources, and the answer says no papers could be retrieved. |
+| `Issue a refund of 40 dollars for order 1234` | Looped through the researcher to the 12-step budget, then writer ↔ human ping-pong. Never asked for sign-off. Then crashed in a new code path. | The risk gate now asks for sign-off before any work. There is no order or payment tool, so the model keeps asking the human for order details. `MAX_HUMAN_QUESTIONS` (default 3) now caps that. A real refund needs a refund tool. |
+
+Lesson: a 3B model can drive the graph, but most of the quality comes from deterministic guards around it. Use a ≥7B local model or a free cloud model (GPT-OSS 120B on Groq or Cerebras) for real work.

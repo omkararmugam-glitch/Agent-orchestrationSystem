@@ -68,6 +68,11 @@ class Settings:
     critic_enabled: bool = field(default_factory=lambda: _env("CRITIC_ENABLED", "true").lower() == "true")
     max_revisions: int = field(default_factory=lambda: int(_env("MAX_REVISIONS", "2")))
     reflection_enabled: bool = field(default_factory=lambda: _env("REFLECTION_ENABLED", "true").lower() == "true")
+    risk_keywords: list[str] = field(default_factory=lambda: [k.strip().lower() for k in _env(
+        "RISK_KEYWORDS", "refund,payment,transfer,wire,delete,legal,contract,terminate").split(",")
+        if k.strip() and k.strip().lower() != "none"])
+    max_human_questions: int = field(default_factory=lambda: int(_env("MAX_HUMAN_QUESTIONS", "3")))
+    json_mode: bool = field(default_factory=lambda: _env("JSON_MODE", "true").lower() == "true")
     transcript_char_budget: int = field(default_factory=lambda: int(_env("TRANSCRIPT_CHAR_BUDGET", "12000")))
     sensitive_tools: set[str] = field(
         default_factory=lambda: {t.strip() for t in _env("SENSITIVE_TOOLS", "send_email,delete_memory").split(",") if t.strip()}

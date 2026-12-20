@@ -51,7 +51,7 @@ class _AlwaysRevise:
 
 def test_critic_revisions_are_bounded(monkeypatch):
     real = graph_mod._model
-    monkeypatch.setattr(graph_mod, "_model", lambda role, tools=None: _AlwaysRevise() if role == "critic" else real(role, tools))
+    monkeypatch.setattr(graph_mod, "_model", lambda role, tools=None, **kw: _AlwaysRevise() if role == "critic" else real(role, tools, **kw))
     monkeypatch.setattr(graph_mod.settings, "max_revisions", 2)
     g = graph_mod.build_graph()
     out = g.invoke({"task": "What is 2 + 2?"}, {"configurable": {"thread_id": "critic-test"}, "recursion_limit": 100})
@@ -121,3 +121,111 @@ def test_arxiv_feed_parser():
     assert p["title"] == "Reflexion: Language Agents with Verbal Reinforcement Learning"
     assert p["published"] == "2023-03-20" and p["authors"] == ["Noah Shinn", "Federico Cassano"]
     assert p["url"].endswith("2303.11366v4")
+
+
+# ---------------------------------------------------------------- fixes from the first real-model run
+def test_parse_decision_tolerates_small_model_output():
+    text = 'Sure! {"note": 1} then {"next": "Researcher: go", "instructions": "x"} and {"other": 2}'
+    assert graph_mod.parse_decision(text)["next"] == "researcher"
+    assert graph_mod.parse_decision('{"next": "nobody"}') is None
+
+
+def test_side_effect_tools_only_when_task_asks():
+    assert not graph_mod.tool_allowed("send_email", "What is 15% of 2400?")
+    assert graph_mod.tool_allowed("send_email", "Email the report to bob@example.com")
+    assert not graph_mod.tool_allowed("delete_memory", "Delete the customer database")
+    assert graph_mod.tool_allowed("delete_memory", "Forget the memory about support hours")
+    assert graph_mod.tool_allowed("calculator", "anything")
+
+
+def test_worker_output_drops_invented_team_turns():
+    out = graph_mod._clean_worker_output("Found nothing.\n\n[supervisor] → researcher: try again")
+    assert out == "Found nothing."
+
+
+def test_fallback_decision_never_asks_human():
+    from langchain_core.messages import AIMessage as A
+    base = {"task": "t", "messages": []}
+    assert graph_mod._fallback_decision(base)["next"] == "researcher"
+    assert graph_mod._fallback_decision({**base, "messages": [A(content="x", name="analyst")]})["next"] == "writer"
+    assert graph_mod._fallback_decision({**base, "messages": [A(content="x", name="writer")]})["next"] == "FINISH"
+
+
+def test_duplicate_tool_call_is_not_executed_twice():
+    from langchain_core.messages import ToolMessage
+    call = {"name": "calculator", "args": {"expression": "1+1"}, "id": "a", "type": "tool_call"}
+    scratch = [AIMessage(content="", tool_calls=[call]), ToolMessage(content="2", tool_call_id="a", name="calculator"),
+               AIMessage(content="", tool_calls=[{**call, "id": "b"}])]
+    out = graph_mod.make_tool_node("analyst")({"scratch": scratch}, {})
+    assert "Duplicate call skipped" in out["scratch"][0].content and "Result was: 2" in out["scratch"][0].content
+
+
+def test_supervisor_loop_breaker(monkeypatch):
+    replies = iter(['{"next": "researcher", "instructions": "find order 1234"}',
+                    '{"next": "writer", "instructions": "answer with what is known"}'])
+
+    class Fake:
+        def invoke(self, _):
+            return AIMessage(content=next(replies))
+    monkeypatch.setattr(graph_mod, "_model", lambda role, tools=None, **kw: Fake())
+    state = {"task": "look up order 1234", "steps": 1, "messages": [
+        HumanMessage(content="look up order 1234", name="user"),
+        AIMessage(content="→ researcher: find order 1234  (reason: r)", name="supervisor"),
+        AIMessage(content="No order database available.", name="researcher")]}
+    assert graph_mod.supervisor_node(state)["next"] == "writer"
+
+
+def test_repeat_detection_covers_alternating_loops():
+    past = [("writer", "draft"), ("human", "ok?"), ("writer", "draft"), ("human", "else?")]
+    assert graph_mod._is_repeat({"next": "writer", "instructions": "draft"}, past)      # third time
+    assert graph_mod._is_repeat({"next": "human", "question": "ok?"}, past)            # same question twice
+    assert not graph_mod._is_repeat({"next": "analyst", "instructions": "draft"}, past)
+    assert not graph_mod._is_repeat({"next": "FINISH"}, past)
+
+
+def test_grounding_flags_invented_papers():
+    evidence = "arxiv_search: ## Reflexion: Language Agents with Verbal Reinforcement Learning (2023-03-20)\nhttp://arxiv.org/abs/2303.11366v4"
+    good = 'Title: "Reflexion: Language Agents with Verbal Reinforcement Learning"\nhttp://arxiv.org/abs/2303.11366v4'
+    bad = 'Title: "Adaptive Learning in Large Language Models: A Survey"\nAuthors: Lee, H.'
+    assert graph_mod.ungrounded_sources(good, evidence) == []
+    assert graph_mod.ungrounded_sources(bad, evidence) == ["Adaptive Learning in Large Language Models: A Survey"]
+    assert graph_mod.ungrounded_sources("The answer is 390.", evidence) == []
+
+
+def test_critic_rejects_invented_source_without_calling_a_model(monkeypatch):
+    monkeypatch.setattr(graph_mod, "_model", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no LLM call")))
+    state = {"task": "summarise a paper", "evidence": ["arxiv_search: arXiv search failed: 403"],
+             "draft": "Here is a summary of https://example.org/fake-paper", "messages": []}
+    out = graph_mod.critic_node(state)
+    assert out["next"] == "revise" and "example.org/fake-paper" in out["messages"][0].content
+
+
+def test_human_decision_without_question_does_not_crash():
+    assert not graph_mod._is_repeat({"next": "human"}, [("writer", "x")])
+
+
+def test_risk_gate_requires_signoff_once():
+    task = "Issue a refund of 40 dollars for order 1234"
+    assert graph_mod._needs_signoff({"task": task, "messages": []})
+    assert not graph_mod._needs_signoff({"task": task, "messages": [HumanMessage(content="ok", name="human_operator")]})
+    assert not graph_mod._needs_signoff({"task": "What is 2 + 2?", "messages": []})
+
+
+def test_save_memory_refuses_failures():
+    from app.tools import save_memory
+    out = save_memory.invoke({"fact": "arXiv search failed with 403 Forbidden"})
+    assert out.startswith("Not saved")
+
+
+def test_human_question_cap(monkeypatch):
+    replies = iter(['{"next": "human", "question": "new question?"}', '{"next": "writer", "instructions": "wrap up"}'])
+
+    class Fake:
+        def invoke(self, _):
+            return AIMessage(content=next(replies))
+    monkeypatch.setattr(graph_mod, "_model", lambda role, tools=None, **kw: Fake())
+    monkeypatch.setattr(graph_mod.settings, "max_human_questions", 2)
+    msgs = [HumanMessage(content="look up order 1234", name="user")]
+    for q in ("a?", "b?"):
+        msgs += [AIMessage(content=f"→ human: {q}", name="supervisor"), HumanMessage(content="yes", name="human_operator")]
+    assert graph_mod.supervisor_node({"task": "look up order 1234", "steps": 1, "messages": msgs})["next"] == "writer"
