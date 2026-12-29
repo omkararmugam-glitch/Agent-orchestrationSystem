@@ -20,6 +20,9 @@ AGENTS = {
     "writer":     ("✍️", "Writer",     "#EC4899"),
     "human":      ("🙋", "Human",      "#F97316"),
     "critic":     ("⚖️", "Critic",     "#14B8A6"),
+    "solver":     ("🧮", "Solver",     "#60A5FA"),
+    "verifier":   ("🔁", "Verifier",   "#2DD4BF"),
+    "judge":      ("🧑‍⚖️", "Judge",      "#FBBF24"),
     "finish":     ("🏁", "Finish",     "#10B981"),
     "escalation": ("🚨", "Escalation", "#F97316"),
     "error":      ("❌", "Error",      "#EF4444"),
@@ -203,7 +206,7 @@ def parse_events(events: list[dict]) -> Trace:
         elif (m := CALL.match(content)) and not node.endswith("_tools"):
             tr.tool_calls += 1
             item = {"type": "call", "tool": m.group(1), "args": m.group(2)}
-        elif node.endswith("_tools") and (m := RESULT.match(content)):
+        elif (node.endswith("_tools") or node in ("solver", "verifier", "judge")) and (m := RESULT.match(content)):
             item = {"type": "result", "tool": m.group(1), "text": m.group(2)}
         elif node == "escalation":
             raw = content.removeprefix("Waiting for a human:").strip()
@@ -227,6 +230,8 @@ def parse_events(events: list[dict]) -> Trace:
 
 # ------------------------------------------------------------------ flow graph
 FLOW_NODES = ["recall", "planner", "supervisor", "researcher", "analyst", "writer", "human", "critic", "finish"]
+SOLVE_NODES = ["recall", "solver", "verifier", "judge", "finish"]
+SOLVE_EDGES = [("recall", "solver"), ("solver", "verifier"), ("verifier", "finish"), ("verifier", "judge"), ("judge", "finish")]
 STATIC_EDGES = [("recall", "planner"), ("planner", "supervisor"), ("supervisor", "researcher"),
                 ("supervisor", "analyst"), ("supervisor", "writer"), ("supervisor", "human"),
                 ("supervisor", "critic"), ("critic", "finish"), ("critic", "supervisor"),
@@ -237,15 +242,23 @@ STATIC_EDGES = [("recall", "planner"), ("planner", "supervisor"), ("supervisor",
 def flow_dot(path: list[str], active: bool, has_planner: bool = True) -> str:
     """Graphviz DOT of the agent graph, with the path this run actually took highlighted."""
     counts: dict[tuple[str, str], int] = {}
-    seq = [p for p in path if p in FLOW_NODES]
+    solved = "verifier" in path  # answered directly by the solver route: show that part of the graph only
+    if solved:
+        nodes, static = SOLVE_NODES, SOLVE_EDGES
+    elif "solver" in path:  # the solver looked at the task and handed it to the team
+        nodes, static = ["recall", "solver", *FLOW_NODES[1:]], [e for e in STATIC_EDGES if e[0] != "recall"] + [("recall", "solver")]
+    else:
+        nodes, static = FLOW_NODES, STATIC_EDGES
+    has_planner = has_planner or solved
+    seq = [p for p in path if p in nodes]
     for a, b in zip(seq, seq[1:]):
         counts[(a, b)] = counts.get((a, b), 0) + 1
-    visits = {n: seq.count(n) for n in FLOW_NODES}
+    visits = {n: seq.count(n) for n in nodes}
     current = seq[-1] if active and seq else None
     lines = ['digraph G {', 'rankdir=LR; bgcolor="transparent"; pad=0.2; nodesep=0.35; ranksep=0.55;',
              'node [shape=box style="rounded,filled" fontname="Helvetica" fontsize=14 penwidth=1.4 margin="0.22,0.1"];',
              'edge [fontname="Helvetica" fontsize=11 arrowsize=0.7];']
-    for n in FLOW_NODES:
+    for n in nodes:
         if n == "planner" and not has_planner and not visits[n]:
             continue
         icon, label, color = AGENTS[n]
@@ -258,9 +271,9 @@ def flow_dot(path: list[str], active: bool, has_planner: bool = True) -> str:
             style = 'fillcolor="#1E2330" color="#334155" fontcolor="#64748B"'
         extra = f"\\n×{v}" if v > 1 else ""
         lines.append(f'{n} [label="{icon} {label}{extra}" {style}];')
-    edges = set(STATIC_EDGES) | set(counts)
+    edges = set(static) | set(counts)
     for a, b in sorted(edges):
-        if (a == "planner" or b == "planner") and not has_planner and not visits["planner"]:
+        if (a == "planner" or b == "planner") and not has_planner and not visits.get("planner"):
             if (a, b) == ("recall", "planner"):
                 lines.append('recall -> supervisor [color="#334155" style=dashed];')
             continue

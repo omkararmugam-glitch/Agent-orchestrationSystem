@@ -76,7 +76,7 @@ def system():
         "models": {"supervisor": _model_label(settings.supervisor_provider, "supervisor"),
                    "workers": _model_label(settings.worker_provider, "researcher"),
                    "fallback": _pool_size()},
-        "features": {"planner": settings.planning_enabled, "critic": settings.critic_enabled,
+        "features": {"solver": settings.solver_enabled, "planner": settings.planning_enabled, "critic": settings.critic_enabled,
                      "reflection": settings.reflection_enabled, "json_mode": settings.json_mode},
         "limits": {"max_supervisor_steps": settings.max_supervisor_steps, "max_revisions": settings.max_revisions,
                    "max_human_questions": settings.max_human_questions},

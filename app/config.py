@@ -65,7 +65,7 @@ class Settings:
     # so every model in the pool adds daily capacity (Groq: ~100 requests/day per model).
     groq_extra_models: list[str] = field(default_factory=lambda: _list("GROQ_EXTRA_MODELS", "qwen/qwen3.8-27b"))
     cerebras_extra_models: list[str] = field(default_factory=lambda: _list("CEREBRAS_EXTRA_MODELS", ""))
-    gemini_extra_models: list[str] = field(default_factory=lambda: _list("GEMINI_EXTRA_MODELS", "gemini-3.1-flash-lite,gemini-3.8-flash"))
+    gemini_extra_models: list[str] = field(default_factory=lambda: _list("GEMINI_EXTRA_MODELS", "gemini-3.1-flash-lite,gemini-3.8-flash,gemini-3.7-flash,gemini-3.6-flash,gemma-4-31b-it"))
     openrouter_extra_models: list[str] = field(default_factory=lambda: _list("OPENROUTER_EXTRA_MODELS", ""))
 
     ollama_base_url: str = field(default_factory=lambda: _env("OLLAMA_BASE_URL", "http://localhost:11434"))
@@ -95,6 +95,14 @@ class Settings:
     # Difficulty-aware routing: the planner rates each task easy/hard; hard tasks get the strong model for
     # analysis and writing, easy ones use the light model for the critic too (saves free quota).
     routing_enabled: bool = field(default_factory=lambda: _env("ROUTING_ENABLED", "true").lower() == "true")
+    # Self-contained questions go to two independent solvers (plus a judge if they disagree) instead of the full team.
+    solver_enabled: bool = field(default_factory=lambda: _env("SOLVER_ENABLED", "true").lower() == "true")
+    # Free models for the solvers, strongest first ("provider:model"). Models without a key are skipped, and the rest of the
+    # pool follows as a fallback.
+    solver_models: list[str] = field(default_factory=lambda: _list(
+        "SOLVER_MODELS", "groq:openai/gpt-oss-120b,cerebras:gpt-oss-120b,gemini:gemini-3.5-flash,"
+                         "gemini:gemini-3.8-flash,gemini:gemini-3.7-flash,gemini:gemini-3.6-flash,gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite,groq:openai/gpt-oss-20b"))
+    solver_reasoning_effort: str = field(default_factory=lambda: _env("SOLVER_REASONING_EFFORT", "high"))
     json_mode: bool = field(default_factory=lambda: _env("JSON_MODE", "true").lower() == "true")
     transcript_char_budget: int = field(default_factory=lambda: int(_env("TRANSCRIPT_CHAR_BUDGET", "8000")))
     sensitive_tools: set[str] = field(

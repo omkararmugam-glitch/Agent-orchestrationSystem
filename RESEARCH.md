@@ -15,15 +15,17 @@ Each upgrade in v1.1 maps to a published result. All of it runs on free models: 
 | **Citation grounding check** | `graph.ungrounded_sources` | Gao et al., *Enabling LLMs to Generate Text with Citations* (ALCE, EMNLP 2023), [arXiv:2305.14627](https://arxiv.org/abs/2305.14627) | Every URL, arXiv id or paper title in the answer must appear in a tool result. If one doesn't, the critic asks for a revision without calling an LLM. This was added after a real run where a 3B model invented two papers. |
 | **Loop breaker** | `graph._is_repeat` | Cemri et al. (MAST), above | "Step repetition" is one of MAST's most common failure modes. The same delegation is refused when it repeats right away or for a third time, and so is the same question to the human a second time. |
 | **Least-privilege tools + risk gate** | `graph.tool_allowed`, `graph._needs_signoff` | — | `send_email`/`delete_memory` are only offered when the task asks for them. Tasks with money, legal or deletion keywords get human sign-off before any work, even if the model forgets to ask. |
+| **Two independent answers + judge** | `solver.py`, `graph.solver_node/verifier_node/judge_node` | Wang et al., *Self-Consistency* (ICLR 2023), [arXiv:2203.11171](https://arxiv.org/abs/2203.11171); Du et al., *Multiagent Debate* (ICML 2024), [arXiv:2305.14325](https://arxiv.org/abs/2305.14325) | Different free models rarely make the same mistake. Agreement ends the run in about 4 requests, and only a disagreement costs a judge. |
+| **Program-aided answers** | `tools.run_python`, `sandbox.py` | Gao et al., *PAL* (ICML 2023), [arXiv:2211.10435](https://arxiv.org/abs/2211.10435) | Arithmetic, counting, dates and tables are computed in a sandboxed Python process. |
 | **arXiv tool** | `tools.arxiv_search` | — | The researcher can find and cite papers through the free arXiv API. |
 
 ## Free models (checked December 2026)
 
 | Provider | Free tier (no card) | Strong model (planner/supervisor/critic) | Fast model (workers) |
 |---|---|---|---|
-| Groq | ~30 req/min, ~1,000 req/day | `openai/gpt-oss-120b` | `openai/gpt-oss-20b` (or `llama-3.3-70b-versatile`) |
+| Groq | 100 req/day per model, 8K tokens/min, 200K tokens/day (measured) | `openai/gpt-oss-120b` | `openai/gpt-oss-20b` (or `llama-3.3-70b-versatile`) |
 | Cerebras | ~30 req/min, ~1M tokens/day | `gpt-oss-120b` | `qwen-3.8-27b` |
-| Google AI Studio | ~5–15 req/min | `gemini-3.8-flash` | `gemini-3.8-flash` |
+| Google AI Studio | Flash: 5 req/min, 20/day per model. Flash-Lite: 15 req/min, about 500/day per model (measured) | `gemini-3.8-flash` | `gemini-3.8-flash` |
 | OpenRouter | 20 req/min, 50 req/day | `openai/gpt-oss-120b:free` | `meta-llama/llama-3.3-70b-instruct:free` |
 | Ollama (local) | unlimited, offline | `qwen3:8b` (needs ~8 GB RAM) | same |
 

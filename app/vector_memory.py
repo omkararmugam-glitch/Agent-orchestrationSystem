@@ -241,21 +241,37 @@ def score(distance: float, meta: dict, now: datetime | None = None) -> float:
             + WEIGHTS["importance"] * importance)
 
 
+_STOP = set("a an and are as at be been by do does did for from had has have how i in is it its me my of on or our s that the their "
+            "this to was we were what when where which who whose will with you your".split())
+
+
+def _words(text: str) -> set[str]:
+    """Content words, crudely stemmed ("rates" ~ "rate", "paid" is left alone)."""
+    return {re.sub(r"(?:ing|ed|es|s|e)$", "", t) if len(t) > 4 else t for t in _TOKEN.findall(text.lower()) if t not in _STOP}
+
+
 def recall(query: str, k: int = 4, max_distance: float = 0.85, kinds: set[str] | None = None,
-           exclude_kinds: set[str] | None = None) -> list[dict]:
-    """Retrieve memories by semantic similarity, then re-rank by relevance + recency + importance."""
+           exclude_kinds: set[str] | None = None, broad: bool = False) -> list[dict]:
+    """Retrieve memories by semantic similarity, then re-rank by relevance + recency + importance.
+
+    `broad` is for an explicit search: a memory that shares any content word with the query also counts. The built-in
+    embedder only sees exact words, so a longer query could otherwise score every relevant memory below the cut-off."""
     store = _store()
     n = store.count()
     if n == 0:
         return []
     try:
-        rows = store.query(query, min(max(k * 3, 10), n), kinds=kinds, exclude_kinds=exclude_kinds)
+        rows = store.query(query, min(max(k * 3, 60 if broad else 10), n), kinds=kinds, exclude_kinds=exclude_kinds)
     except Exception:  # noqa: BLE001  (e.g. no document matches the filter)
         return []
     now = datetime.now(timezone.utc)
     cands = []
+    wanted = _words(query) if broad else set()
     for i, doc, meta, dist in rows:
-        if dist > max_distance:
+        shared = len(wanted & _words(doc))
+        if shared:
+            dist = min(dist, 1.0 - shared / (len(wanted) + 1))
+        elif dist > max_distance:
             continue
         cands.append({"id": i, "text": doc, "distance": round(dist, 3), **meta,
                       "score": round(score(dist, meta, now), 3)})
