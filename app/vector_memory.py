@@ -267,10 +267,13 @@ def recall(query: str, k: int = 4, max_distance: float = 0.85, kinds: set[str] |
     now = datetime.now(timezone.utc)
     cands = []
     wanted = _words(query) if broad else set()
-    for i, doc, meta, dist in rows:
-        shared = len(wanted & _words(doc))
+    docs = [_words(doc) for _, doc, _, _ in rows] if broad else [set()] * len(rows)
+    # Rare words count more: in "total pay of Zara", "Zara" says far more than "total".
+    weight = {w: math.log(1 + len(rows) / df) for w in wanted if (df := sum(w in d for d in docs))}
+    for (i, doc, meta, dist), words in zip(rows, docs):
+        shared = sum(weight[w] for w in weight if w in words)
         if shared:
-            dist = min(dist, 1.0 - shared / (len(wanted) + 1))
+            dist = min(dist, 1.0 - shared / (sum(weight.values()) + 0.5))
         elif dist > max_distance:
             continue
         cands.append({"id": i, "text": doc, "distance": round(dist, 3), **meta,
@@ -291,6 +294,23 @@ def recall(query: str, k: int = 4, max_distance: float = 0.85, kinds: set[str] |
         except Exception:  # noqa: BLE001  (best effort)
             pass
     return top
+
+
+def recall_linked(query: str, k: int = 8, exclude_kinds: set[str] | None = None) -> list[dict]:
+    """Multi-hop recall: "Asha works on Orion" leads to the memories about Orion, which the question never mentions.
+    Names found in the first results, but not in the query, are looked up once more (as in IRCoT, Trivedi et al., 2023)."""
+    found = recall(query, k=k, exclude_kinds=exclude_kinds, broad=True)
+    hits, rest = found[:max(2, k // 2)], found[max(2, k // 2):]  # leave room for the second hop
+    known = _words(query)
+    names = [n for h in hits for n in re.findall(r"\b[A-Z][a-zA-Z0-9]{2,}\b", h["text"]) if not _words(n) <= known]
+    seen = {h["id"] for h in hits}
+    linked = [h for n in list(dict.fromkeys(names))[:8] for h in recall(n, k=3, exclude_kinds=exclude_kinds, broad=True)
+              if re.search(rf"\b{re.escape(n)}\b", h["text"])]
+    for h in linked + rest:
+        if h["id"] not in seen and len(hits) < k:
+            seen.add(h["id"])
+            hits.append(h)
+    return hits
 
 
 def forget(mem_id: str) -> None:

@@ -196,9 +196,17 @@ def days_between(start_date: str, end_date: str, count_both_ends: bool = False) 
 
 @tool
 def lookup_order(order_id: str) -> str:
-    """Look up an order in the shop's order system: customer, item, amount, age, and how much is already refunded."""
+    """Look up orders in the shop's order system: customer, item, amount, age, and how much is already refunded.
+    For several orders, pass all ids in one call, separated by commas."""
     from app import payments
 
+    ids = [x for x in re.split(r"[\s,;]+", order_id.strip()) if x]
+    if len(ids) > 1:
+        return "\n".join(_describe_order(payments, i) for i in ids[:50])
+    return _describe_order(payments, order_id)
+
+
+def _describe_order(payments, order_id: str) -> str:
     o = payments.lookup(order_id)
     if o is None:
         return f"Order {order_id} not found."
@@ -231,7 +239,7 @@ def fetch_url(url: str) -> str:
 @tool
 def search_memory(query: str) -> str:
     """Search long-term memory (facts and results from earlier runs) for anything relevant to the query."""
-    hits = vector_memory.recall(query, k=6, exclude_kinds={"lesson"}, broad=True)  # lessons are for the planner/supervisor
+    hits = vector_memory.recall_linked(query, k=8, exclude_kinds={"lesson"})  # lessons are for the planner/supervisor
     if not hits:
         return "No relevant memories."
     return "\n".join(f"- ({h['id']}) {h['text']}" for h in hits)

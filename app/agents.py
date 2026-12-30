@@ -55,7 +55,8 @@ WORKERS: dict[str, WorkerSpec] = {
             description="Acts on the shop's order system: looks up orders and issues refunds (refunds need human approval and follow the refund policy).",
             system_prompt=(
                 "You are the Operations agent in a multi-agent team. You act on real systems. Always call "
-                "lookup_order first to check the order. Only call issue_refund when the task asks for a refund; "
+                "lookup_order first to check the order (several orders: all ids in one call). Report the "
+                "details of every order you looked up, not only a result. Only call issue_refund when the task asks for a refund; "
                 "use the order's exact amount for a full refund. The system asks a human to approve every refund "
                 "and enforces the refund policy. Report exactly what happened (issued, refused and why, or not "
                 "found), never what you would do."

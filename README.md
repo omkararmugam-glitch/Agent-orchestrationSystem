@@ -148,14 +148,14 @@ Each run prints a table and writes `evals/results/<label>.json` (pass/fail per c
 
 ### Hard set: 500 questions
 
-`evals/hard/test.jsonl` has 500 hard questions with known answers: MATH level 5 (110), MMLU-Pro 10-option exam questions in 14 subjects (140), BIG-Bench Hard logic tasks (130) and 120 generated business and tool questions (finance, working days, tables, memory, orders, routes, code tracing) whose answers are computed by code. `dev.jsonl` has 106 other questions: develop on those, and use the 500 only to measure. Grading is done by code, never by a model.
+`evals/hard/test.jsonl` has 500 hard questions with known answers: MATH level 5 (110), MMLU-Pro 10-option exam questions in 14 subjects (140), BIG-Bench Hard logic tasks (130) and 120 generated business and tool questions (finance, working days, tables, memory, orders, routes, code tracing) whose answers are computed by code. `dev.jsonl` has 106 other questions and `dev-tools.jsonl` 20 more memory and order questions: develop on those, and use the 500 only to measure. Grading is done by code, never by a model.
 
 ```bash
 pip install math-verify                                                       # only for grading
 python -m evals.hard.run --set dev  --label my-change --provider groq --fallback gemini
 python -m evals.hard.run --set test --label v1 --provider groq --fallback gemini   # run again to resume
 ```
-A question takes about 4 model requests, so 500 questions need roughly 2 days of the free Groq + Gemini limits. The run saves after every question and continues where it stopped. Questions that could not run because the quotas were used up stay pending and are not scored.
+A question takes about 4 model requests, so 500 questions need roughly 2 to 3 days of the free Groq + Gemini limits. The run saves after every question and continues where it stopped. Questions that could not run because the quotas were used up stay pending and are not scored.
 
 ## Tests
 ```bash

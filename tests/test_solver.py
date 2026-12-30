@@ -155,3 +155,30 @@ def test_timeouts_wait_like_quota_errors(monkeypatch):
     monkeypatch.setattr(llm, "blocked_models", lambda: {"m": datetime.now(timezone.utc) + timedelta(seconds=1)})
     monkeypatch.setattr(llm.time, "sleep", lambda s: None)
     assert llm._invoke_waiting(RunnableLambda(flaky), "x", None) == "ok"
+
+
+def test_linked_recall_follows_names(monkeypatch, tmp_path):
+    from app import vector_memory as vm
+
+    facts = ["Zara reports to Milo and works on the Falcon project.", "Milo approved an hourly rate of $41 for the Falcon project.",
+             "Falcon overtime: hours above 35 are paid at 1.5 times the rate."]
+    for f in facts:
+        vm.remember(f, kind="manual")
+    got = {h["text"] for h in vm.recall_linked("What is the total pay of Zara for 30 hours?")}
+    assert set(facts) <= got
+
+
+def test_lookup_order_takes_several_ids():
+    from app.payments import seed_orders
+    from app.tools import lookup_order
+
+    seed_orders([{"id": "Z1", "customer": "a", "amount": 5, "days_ago": 1}, {"id": "Z2", "customer": "b", "amount": 7, "days_ago": 50}])
+    out = lookup_order.invoke({"order_id": "Z1, Z2, Z9"})
+    assert "amount 5.00" in out and "OUTSIDE" in out and "Z9 not found" in out
+
+
+def test_human_is_not_asked_before_memory_is_searched():
+    state = {"task": "Using long-term memory: what is the pay of Asha?", "evidence": []}
+    assert g._memory_unsearched(state)
+    assert not g._memory_unsearched({**state, "evidence": ["search_memory: none"]})
+    assert not g._memory_unsearched({"task": "Refund order 1", "evidence": []})

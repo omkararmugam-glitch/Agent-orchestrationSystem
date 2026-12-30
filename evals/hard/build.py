@@ -220,6 +220,9 @@ def main() -> None:
         rng.shuffle(rows)  # so a partial run is still a fair sample
         (HERE / f"{name}.jsonl").write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows))
         print(name, len(rows))
+    # Extra practice for the questions that need the whole team (memory and the order system)
+    extra = [x for x in generated(10, 3, "tools") if "setup" in x]
+    (HERE / "dev-tools.jsonl").write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in extra))
 
 
 if __name__ == "__main__":

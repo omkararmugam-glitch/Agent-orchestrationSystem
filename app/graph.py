@@ -221,8 +221,14 @@ Team members:
 {workers}
 - human: a human operator, for missing information or sign-off on risky/irreversible actions.
 
+Relevant long-term memories (already found, treat them as known facts):
+{memories}
+
 Lessons learned from earlier runs:
 {lessons}
+
+Facts that are missing here may still be in long-term memory, an order system or on the web: plan a worker step to look \
+there before any human step.
 
 Reply with the numbered plan only, then one last line: "DIFFICULTY: easy" if one or two simple steps answer \
 the task, or "DIFFICULTY: hard" if it needs several dependent steps, careful multi-step reasoning or research."""
@@ -284,9 +290,13 @@ def _evidence_text(state: State) -> str:
 
 
 # ------------------------------------------------------------------ nodes
+ASKS_MEMORY = re.compile(r"(?i)\b(memory|remember|told you)\b")
+
+
 def recall_node(state: State) -> dict:
-    asks_memory = bool(re.search(r"(?i)\b(memory|remember|told you)\b", state["task"]))
-    hits = vector_memory.recall(state["task"], k=6 if asks_memory else 4, exclude_kinds={"lesson"}, broad=asks_memory)
+    asks_memory = bool(ASKS_MEMORY.search(state["task"]))
+    hits = (vector_memory.recall_linked(state["task"], k=8, exclude_kinds={"lesson"}) if asks_memory
+            else vector_memory.recall(state["task"], k=4, exclude_kinds={"lesson"}))
     lessons = vector_memory.recall(state["task"], k=3, kinds={"lesson"})
     return {"memories": [h["text"] for h in hits], "lessons": [h["text"] for h in lessons],
             "steps": 0, "revisions": 0, "plan": "", "draft": "", "route": "team",
@@ -365,7 +375,8 @@ def judge_node(state: State) -> dict:
 
 
 def planner_node(state: State) -> dict:
-    prompt = [SystemMessage(content=PLANNER_PROMPT.format(workers=_workers_text(), lessons=_bullets(state.get("lessons")))),
+    prompt = [SystemMessage(content=PLANNER_PROMPT.format(workers=_workers_text(), lessons=_bullets(state.get("lessons")),
+                                                           memories=_bullets(state.get("memories")))),
               HumanMessage(content=f"TASK: {state['task']}")]
     plan, level = split_difficulty(text_of(_model("planner").invoke(prompt)) or "(no plan)")
     return {"plan": plan, "difficulty": level,
@@ -406,6 +417,11 @@ def supervisor_node(state: State) -> dict:
                                                    "have the writer answer with what is known, or FINISH.")]
             decision = None
             continue
+        if decision["next"] == "human" and _memory_unsearched(state):
+            prompt += [reply, HumanMessage(content="The task refers to long-term memory and nobody has searched it for the "
+                                                   "missing facts yet. Send the researcher to search memory for them first.")]
+            decision = None
+            continue
         if _is_repeat(decision, past):
             prompt += [reply, HumanMessage(content="You already chose exactly this step earlier and it did not help. "
                                                    "Choose a different step (another worker, or FINISH with what the "
@@ -443,6 +459,12 @@ def _needs_signoff(state: State) -> bool:
     if not any(re.search(rf"\b{re.escape(k)}", low) for k in settings.risk_keywords):
         return False
     return not any(getattr(m, "name", "") == "human_operator" for m in state.get("messages", []))
+
+
+def _memory_unsearched(state: State) -> bool:
+    """The task points at long-term memory, and no worker has called search_memory in this run."""
+    return bool(ASKS_MEMORY.search(state["task"])) and not any(
+        e.startswith("search_memory:") for e in state.get("evidence", []) or [])
 
 
 def _past_decisions(state: State) -> list[tuple[str, str]]:
@@ -572,6 +594,10 @@ def make_worker_node(name: str):
         if not text:  # empty reply: fall back to the last tool result so the work isn't lost
             last = next((m for m in reversed(scratch) if isinstance(m, ToolMessage)), None)
             text = f"(no summary) Last tool result: {str(last.content)[:1500]}" if last else "(no output)"
+        looked_up = [str(m.content) for m in scratch if isinstance(m, ToolMessage) and m.name == "lookup_order"
+                     and not str(m.content).startswith(("Duplicate", "Tool error"))]
+        if looked_up:  # a small model may report only a number: the team needs the records themselves
+            text += "\n\nOrder records:\n" + "\n".join(looked_up)[:3000]
         done = [f"{m.name} → {m.content}" for m in scratch if isinstance(m, ToolMessage)
                 and m.name in settings.sensitive_tools
                 and not str(m.content).startswith(("REJECTED", "Duplicate", "Already", f"{m.name} NOT", f"{m.name} failed"))]
