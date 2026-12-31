@@ -19,6 +19,15 @@ def _number(s: str) -> float | None:
     return float(m.group(1)) if m else None
 
 
+def _mixed(s: str) -> str:
+    """A mixed number ("1 4/5" or "1\\frac{4}{5}") as one fraction; anything else is unchanged."""
+    m = re.fullmatch(r"(-?)(\d+)(?:\s+(\d+)\s*/\s*(\d+)|\s*\\[dt]?frac\{(\d+)\}\{(\d+)\})", s)
+    if not m:
+        return s
+    sign, whole, n, d = m[1], int(m[2]), int(m[3] or m[5]), int(m[4] or m[6])
+    return f"{sign}\\frac{{{whole * d + n}}}{{{d}}}" if d else s
+
+
 def _math_equal(gold: str, got: str) -> bool:
     from math_verify import parse, verify
 
@@ -30,6 +39,7 @@ def _math_equal(gold: str, got: str) -> bool:
         a = a.replace(u, t)
     if "," not in g and re.fullmatch(r"-?\d{1,3}(,\d{3})+(\.\d+)?", a):
         a = a.replace(",", "")  # thousands separators
+    g, a = _mixed(g), _mixed(a)
     if re.sub(r"\s", "", g) == re.sub(r"\s", "", a):
         return True
     if g.count(",") != a.count(",") and "\\pm" not in g + a and "\\!" not in g and "$" not in g:

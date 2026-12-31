@@ -7,8 +7,11 @@ from langchain_core.runnables import RunnableLambda
 
 from app import graph as g
 from app import llm
+from app.db import init_db
 from app.sandbox import run_code
 from app.solver import final_line, same_answer
+
+init_db()
 
 
 class Script:
@@ -182,3 +185,14 @@ def test_human_is_not_asked_before_memory_is_searched():
     assert g._memory_unsearched(state)
     assert not g._memory_unsearched({**state, "evidence": ["search_memory: none"]})
     assert not g._memory_unsearched({"task": "Refund order 1", "evidence": []})
+
+
+def test_grader_mixed_numbers():
+    pytest.importorskip("math_verify")
+    from evals.hard.grade import grade
+
+    q = {"kind": "math", "answer": "1\\frac{4}{5}"}
+    for right in ("1 4/5", "9/5", "1.8", "$1\\frac{4}{5}$"):
+        assert grade(q, f"Final answer: {right}")[0], right
+    for wrong in ("4/5", "14/5", "1 3/5", "-1 4/5"):
+        assert not grade(q, f"Final answer: {wrong}")[0], wrong
