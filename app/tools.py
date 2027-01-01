@@ -47,6 +47,15 @@ def calculator(expression: str) -> str:
 
 
 @tool
+def run_python(code: str) -> str:
+    """Run a short Python program and return what it prints. Use it for exact maths (sympy), counting, brute-force
+    search, simulations, dates and tables. Only standard maths modules and sympy; no files or network. Use print()."""
+    from app.sandbox import run_code
+
+    return run_code(code)
+
+
+@tool
 def current_datetime() -> str:
     """Return the current UTC date and time (ISO 8601)."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -187,9 +196,17 @@ def days_between(start_date: str, end_date: str, count_both_ends: bool = False) 
 
 @tool
 def lookup_order(order_id: str) -> str:
-    """Look up an order in the shop's order system: customer, item, amount, age, and how much is already refunded."""
+    """Look up orders in the shop's order system: customer, item, amount, age, and how much is already refunded.
+    For several orders, pass all ids in one call, separated by commas."""
     from app import payments
 
+    ids = [x for x in re.split(r"[\s,;]+", order_id.strip()) if x]
+    if len(ids) > 1:
+        return "\n".join(_describe_order(payments, i) for i in ids[:50])
+    return _describe_order(payments, order_id)
+
+
+def _describe_order(payments, order_id: str) -> str:
     o = payments.lookup(order_id)
     if o is None:
         return f"Order {order_id} not found."
@@ -222,7 +239,7 @@ def fetch_url(url: str) -> str:
 @tool
 def search_memory(query: str) -> str:
     """Search long-term memory (facts and results from earlier runs) for anything relevant to the query."""
-    hits = vector_memory.recall(query, k=4, exclude_kinds={"lesson"})  # lessons are for the planner/supervisor
+    hits = vector_memory.recall_linked(query, k=8, exclude_kinds={"lesson"})  # lessons are for the planner/supervisor
     if not hits:
         return "No relevant memories."
     return "\n".join(f"- ({h['id']}) {h['text']}" for h in hits)
@@ -254,6 +271,6 @@ def send_email(to: str, subject: str, body: str, config: RunnableConfig) -> str:
     return f"Email to {to} sent (demo: stored in the outbox). It is done; do not send it again."
 
 
-ALL_TOOLS = {t.name: t for t in [calculator, current_datetime, days_between, web_search, wikipedia_search,
+ALL_TOOLS = {t.name: t for t in [calculator, run_python, current_datetime, days_between, web_search, wikipedia_search,
                                  arxiv_search, fetch_url, lookup_order, issue_refund,
                                  search_memory, save_memory, delete_memory, send_email]}

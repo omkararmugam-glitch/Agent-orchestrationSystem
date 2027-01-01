@@ -36,7 +36,8 @@ OPENAI_COMPATIBLE = {
 }
 FREE_PROVIDERS = {*OPENAI_COMPATIBLE, "ollama", "offline"}
 # Roles that need the strongest model: routing, planning and judging (see RESEARCH.md).
-STRONG_ROLES = {"supervisor", "planner", "critic", "reflector"}
+STRONG_ROLES = {"supervisor", "planner", "critic", "reflector", "solver", "verifier", "judge"}
+SOLVER_ROLES = {"solver", "verifier", "judge"}
 
 
 def model_name(provider: str, role: str) -> str:
@@ -60,6 +61,9 @@ def _build(provider: str, role: str, model: str | None = None) -> BaseChatModel:
 
     from langchain_openai import ChatOpenAI  # generic OpenAI-compatible client, no OpenAI account needed
 
+    if provider == "gemini":
+        ChatOpenAI = _gemini_class()  # noqa: N806
+
     if provider == "ollama":
         return ChatOpenAI(model=model or settings.ollama_model, api_key="ollama",
                           base_url=settings.ollama_base_url.rstrip("/") + "/v1", temperature=0, timeout=300)
@@ -72,7 +76,65 @@ def _build(provider: str, role: str, model: str | None = None) -> BaseChatModel:
     if provider == "openrouter" and not model.endswith(":free"):
         raise ValueError(f"OpenRouter model '{model}' is not a free variant. Use a model id ending in ':free'.")
     # One quick retry only: on a quota error it is faster to move on to the next free model.
+    extra = {}
+    if role in SOLVER_ROLES:
+        # Think properly before answering. Without this, Gemini Flash-Lite barely reasons on hard questions.
+        if provider == "gemini" or "gpt-oss" in model:
+            extra["reasoning_effort"] = settings.solver_reasoning_effort
+        return ChatOpenAI(model=model, api_key=key, base_url=base_url(), temperature=0, max_retries=0, timeout=90, **extra)
     return ChatOpenAI(model=model, api_key=key, base_url=base_url(), temperature=0, max_retries=1, timeout=60)
+
+
+_SIGNATURES: dict[str, str] = {}  # tool-call id -> Gemini's thought signature, needed to send that call back
+NO_SIGNATURE = "skip_thought_signature_validator"  # documented placeholder for calls made by another model
+
+
+def _gemini_class():
+    """ChatOpenAI that keeps Gemini's thought signatures. Without them Gemini rejects its own earlier tool calls, and when
+    they are sent as plain text instead it tends to run the same tool again and again."""
+    from langchain_openai import ChatOpenAI
+
+    class GeminiChat(ChatOpenAI):
+        def _create_chat_result(self, response, generation_info=None):
+            d = response if isinstance(response, dict) else response.model_dump()
+            for ch in d.get("choices") or []:
+                for tc in (ch.get("message") or {}).get("tool_calls") or []:
+                    sig = ((tc.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                    if sig and tc.get("id"):
+                        if len(_SIGNATURES) > 2000:
+                            _SIGNATURES.clear()
+                        _SIGNATURES[tc["id"]] = sig
+            return super()._create_chat_result(response, generation_info)
+
+        def _get_request_payload(self, input_, *, stop=None, **kwargs):
+            payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+            for m in payload.get("messages") or []:
+                for tc in m.get("tool_calls") or []:
+                    tc["extra_content"] = {"google": {"thought_signature": _SIGNATURES.get(tc.get("id"), NO_SIGNATURE)}}
+            return payload
+
+    return GeminiChat
+
+
+class ProviderError(RuntimeError):
+    """A failed model call, with the provider's own explanation (e.g. which quota ran out and for how long)."""
+
+
+def _with_details(runnable: Runnable) -> Runnable:
+    def call(inp, config):
+        try:
+            return runnable.invoke(inp, config)
+        except Exception as e:  # noqa: BLE001
+            body, cause = "", e
+            while cause is not None and not body:
+                body = str(getattr(getattr(cause, "response", None), "text", "") or "")
+                cause = cause.__cause__
+            # Gemini wraps its errors in a list, which the client library drops: "Error code: 429" and nothing else.
+            quota = "; ".join(re.findall(r"per (?:day|minute) limit exceeded[^\\.]*", body))
+            retry = re.search(r"retry in [\w.]+", body)
+            extra = " ".join(x for x in (quota, retry.group(0) if retry else "") if x)
+            raise ProviderError(f"{type(e).__name__}: {str(e)[:600]}" + (f" ({extra})" if extra else "")) from e
+    return RunnableLambda(call, name="model-call")
 
 
 def _provider_for(role: str) -> str:
@@ -117,6 +179,18 @@ def candidates(role: str) -> list[tuple[str, str]]:
     return list(dict.fromkeys(core + extras))
 
 
+def solver_candidates(avoid: list[str] | None = None) -> list[tuple[str, str]]:
+    """Models for the solver route, strongest first. `avoid` holds model ids that already answered this question:
+    they move to the back, so the second opinion comes from a different model whenever one is free."""
+    pool = candidates("supervisor")
+    if _provider_for("supervisor").lower().strip() in OPENAI_COMPATIBLE:
+        listed = [tuple(x.split(":", 1)) for x in settings.solver_models if ":" in x]
+        # OpenRouter ids end in ":free", which split(":", 1) keeps with the model. _build still refuses paid ones.
+        pool = list(dict.fromkeys([(p, m) for p, m in listed if _has_key(p)] + pool))
+    family = {a.split("/")[-1] for a in avoid or []}
+    return [c for c in pool if c[1].split("/")[-1] not in family] + [c for c in pool if c[1].split("/")[-1] in family]
+
+
 def label(provider: str, model: str) -> str:
     return provider if provider == "offline" else f"{provider} · {model}"
 
@@ -140,7 +214,7 @@ def get_fallback_models(role: str) -> list[BaseChatModel]:
 # ------------------------------------------------------------------ quota tracking
 QUOTA_HINT = re.compile(r"(?i)\b(429|rate.?limit|quota|resource.?exhausted|too many requests)")
 BUSY_HINT = re.compile(r"(?i)\b(503|unavailable|overloaded|high demand|timed out|timeout)\b")  # provider busy: rest a minute
-WAIT = re.compile(r"(?i)try again in\s+(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:([\d.]+)s)?")
+WAIT = re.compile(r"(?i)(?:try again|retry) in\s+(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:([\d.]+)s)?")
 
 
 def cooldown_seconds(error: str) -> float:
@@ -195,12 +269,13 @@ def _record(role: str, name: str, ok: bool, error: str | None, config) -> None:
 TIER_ROLE = {"strong": "supervisor", "light": "writer"}  # a role that already uses each tier's models
 
 
-def build_chain(role: str, prepare: Callable[[BaseChatModel], Runnable], tier: str | None = None) -> Runnable:
+def build_chain(role: str, prepare: Callable[[BaseChatModel], Runnable], tier: str | None = None,
+                cands: list[tuple[str, str]] | None = None) -> Runnable:
     """The role's model with every other free model as a fallback. Models whose quota ran out are moved
     to the back (not dropped, in case every model is limited). Each call is recorded for the dashboard.
     `tier` ("strong" | "light") overrides the role's default model tier (difficulty-aware routing)."""
     blocked = blocked_models()
-    cands = candidates(TIER_ROLE.get(tier or "", role))
+    cands = cands or candidates(TIER_ROLE.get(tier or "", role))
     cands = [c for c in cands if label(*c) not in blocked] + [c for c in cands if label(*c) in blocked]
     chain = []
     for i, (provider, model) in enumerate(cands):
@@ -212,9 +287,7 @@ def build_chain(role: str, prepare: Callable[[BaseChatModel], Runnable], tier: s
             continue
         name = label(provider, model)
         runnable = prepare(llm)
-        if provider == "gemini":
-            runnable = RunnableLambda(tool_turns_as_text, name="gemini-tool-history") | runnable
-        chain.append(runnable.with_listeners(
+        chain.append(_with_details(runnable).with_listeners(
             on_end=lambda run, config, n=name: _record(role, n, True, None, config),
             on_error=lambda run, config, n=name: _record(role, n, False, str(run.error), config)))
     if not chain:
@@ -266,7 +339,9 @@ def _invoke_waiting(runnable: Runnable, inp, config):
         try:
             return runnable.invoke(inp, config)
         except Exception as e:  # noqa: BLE001
-            if attempt == WAIT_ROUNDS or not QUOTA_HINT.search(f"{type(e).__name__} {e}"):
+            # The error raised is the first model's; a timeout or an overloaded provider clears just like a quota does.
+            text = f"{type(e).__name__} {e}"
+            if attempt == WAIT_ROUNDS or not (QUOTA_HINT.search(text) or BUSY_HINT.search(text)):
                 raise
             blocked = blocked_models()
             if not blocked:

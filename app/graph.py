@@ -1,7 +1,8 @@
 """LangGraph supervisor/worker graph with memory, planning, self-critique and human-in-the-loop escalation.
 
       recall (ChromaDB: facts + lessons, re-ranked by relevance/recency/importance)
-        ▼
+        ├──► solver ──► verifier ──► (judge) ──► finish     self-contained questions, see app/solver.py
+        ▼   (tasks that need tools, memory, research or actions)
       planner (Plan-and-Solve: short numbered plan)
         ▼
   ┌─► supervisor ──► researcher ⇄ researcher_tools ─┐
@@ -29,7 +30,9 @@ from langgraph.types import interrupt
 from app import vector_memory
 from app.agents import WORKERS
 from app.config import settings
-from app.llm import build_chain
+from app.llm import build_chain, solver_candidates
+from app.solver import (HANDOFF_RULE, JUDGE_PROMPT, NEEDS_TEAM, SOLVER_PROMPT, disagreement, final_line, same_answer, solve,
+                        with_final_line)
 
 MAX_TOOL_ROUNDS = 4  # each round is one request against a free quota
 
@@ -49,6 +52,9 @@ class State(TypedDict, total=False):
     draft: str           # answer proposed by the supervisor, awaiting the critic
     revisions: int       # how many times the critic sent the answer back
     difficulty: str      # "easy" | "hard", rated by the planner; drives model routing
+    route: str           # "solve" (direct answer, double-checked) | "team"
+    solution: str        # the solver's answer, compared with the verifier's
+    solved_by: list[str]  # model ids that already answered, so the next opinion uses another one
     evidence: Annotated[list[str], operator.add]  # every tool result of the run, for the grounding check
 
 
@@ -194,9 +200,11 @@ is known and say clearly what is missing.
 Never ask the human to send it or to approve or review a draft email or action: sensitive tools such as send_email \
 pause for the human's approval automatically. When a worker reports "Done (with the human's approval)", \
 that action is complete: do not repeat it.
+- A number computed by a tool is more reliable than one stated by the critic or by yourself.
 - If the critic asked for a revision, fix exactly those issues (usually by delegating to the right worker) \
 before choosing FINISH again.
-- When the user's task is fully answered, choose FINISH and put the complete final answer in final_answer.
+- When the user's task is fully answered, choose FINISH and put the complete final answer in final_answer. Keep to every \
+format instruction in the task, such as a required last line, and copy numbers exactly as the workers reported them.
 
 Reply with ONLY a JSON object, no other text:
 {{"next": "<researcher|analyst|writer|human|FINISH>", "reason": "<why>", "instructions": "<for the worker>", \
@@ -213,8 +221,14 @@ Team members:
 {workers}
 - human: a human operator, for missing information or sign-off on risky/irreversible actions.
 
+Relevant long-term memories (already found, treat them as known facts):
+{memories}
+
 Lessons learned from earlier runs:
 {lessons}
+
+Facts that are missing here may still be in long-term memory, an order system or on the web: plan a worker step to look \
+there before any human step.
 
 Reply with the numbered plan only, then one last line: "DIFFICULTY: easy" if one or two simple steps answer \
 the task, or "DIFFICULTY: hard" if it needs several dependent steps, careful multi-step reasoning or research."""
@@ -224,7 +238,9 @@ Check the proposed final answer against the user's task and the team transcript.
 parts of the task left unanswered, claims not supported by the transcript, calculation mistakes, \
 and a format that does not match what the user asked for. Any paper, author, URL or number that the \
 researcher or analyst did not actually find is a fabrication: always ask for a revision then. \
-Do not nitpick style.
+Do not nitpick style. Numbers and dates printed by a tool (calculator, run_python, days_between, lookup_order) are \
+correct computations: never overrule them with arithmetic in your head. If you think the wrong thing was computed, ask \
+for a new tool run and say what should change, but do not supply a number yourself.
 
 Judge the answer's format only against what the user's TASK asks for. Plain text or Markdown is fine unless \
 the task itself asks for another format. The JSON rule below applies to YOUR reply, not to the answer.
@@ -274,11 +290,16 @@ def _evidence_text(state: State) -> str:
 
 
 # ------------------------------------------------------------------ nodes
+ASKS_MEMORY = re.compile(r"(?i)\b(memory|remember|told you)\b")
+
+
 def recall_node(state: State) -> dict:
-    hits = vector_memory.recall(state["task"], k=4, exclude_kinds={"lesson"})
+    asks_memory = bool(ASKS_MEMORY.search(state["task"]))
+    hits = (vector_memory.recall_linked(state["task"], k=8, exclude_kinds={"lesson"}) if asks_memory
+            else vector_memory.recall(state["task"], k=4, exclude_kinds={"lesson"}))
     lessons = vector_memory.recall(state["task"], k=3, kinds={"lesson"})
     return {"memories": [h["text"] for h in hits], "lessons": [h["text"] for h in lessons],
-            "steps": 0, "revisions": 0, "plan": "", "draft": "",
+            "steps": 0, "revisions": 0, "plan": "", "draft": "", "route": "team",
             "messages": [HumanMessage(content=state["task"], name="user")]}
 
 
@@ -290,8 +311,72 @@ def _workers_text() -> str:
     return "\n".join(f"- {w.name}: {w.description}" for w in WORKERS.values())
 
 
+ACTION_WORDS = re.compile(r"(?i)\b(e-?mail|refund|long-term memory|remember that|arxiv|search the web|look up orders?)\b")
+
+
+def entry_route(state: State) -> str:
+    """Tasks that plainly ask for an action, memory or research skip the solver, which would only hand them over."""
+    return "team" if ACTION_WORDS.search(state["task"]) else "solver"
+
+
+def _solver_model(role: str, tools: list, avoid: list[str]):
+    return build_chain(role, lambda m: _prepare(m, tools), cands=solver_candidates(avoid))
+
+
+def _with_context(state: State) -> str:
+    known = state.get("memories") or []
+    return state["task"] + (f"\n\n(Background from earlier runs, often irrelevant:\n{_bullets(known)[:1500]})" if known else "")
+
+
+def solver_node(state: State) -> dict:
+    """Answers a self-contained question, or hands the task to the team. It has no tool that acts on the outside world,
+    so a wrong choice here can never send, refund or delete anything."""
+    try:
+        tried: list[str] = []
+        for _ in range(2):  # a model that ends without an answer gets replaced once
+            text, used, log, ev = solve("solver", SOLVER_PROMPT + HANDOFF_RULE, _with_context(state), _solver_model, tried)
+            if NEEDS_TEAM in text or final_line(text):
+                break
+            tried.append(used)
+    except Exception as e:  # noqa: BLE001  (the team has its own models and fallbacks)
+        return {"route": "team", "messages": [AIMessage(content=f"Solver unavailable, the team takes over: {e}"[:300], name="solver")]}
+    if NEEDS_TEAM in text or not final_line(text):
+        why = "This task needs the team" if NEEDS_TEAM in text else "No clear answer from the solver"
+        return {"route": "team", "messages": [AIMessage(content=f"{why} → planner", name="solver")]}
+    return {"route": "solve", "solution": text, "draft": text, "solved_by": [used], "evidence": ev,
+            "messages": [AIMessage(content=x, name="solver") for x in [*log, text]]}
+
+
+def verifier_node(state: State) -> dict:
+    """Answers the task again from scratch on another model, without seeing the first solution."""
+    first = state.get("solution", "")
+    try:
+        text, used, log, ev = solve("verifier", SOLVER_PROMPT, _with_context(state), _solver_model, state.get("solved_by"))
+    except Exception as e:  # noqa: BLE001  (the first answer still stands if every other model is out of quota)
+        if not final_line(first):
+            raise
+        return {"next": "agree", "messages": [AIMessage(content=f"No second opinion available: {e}"[:300], name="verifier")]}
+    agree = same_answer(first, text)
+    verdict = "Both answers agree." if agree else "The answers differ → judge."
+    return {"next": "agree" if agree else "differ", "solved_by": [*state.get("solved_by", []), used], "evidence": ev,
+            "draft": first if agree else text,
+            "messages": [AIMessage(content=x, name="verifier") for x in [*log, f"{text}\n\n{verdict}"]]}
+
+
+def judge_node(state: State) -> dict:
+    first, second = state.get("solution", ""), state.get("draft", "")
+    try:
+        text, used, log, ev = solve("judge", JUDGE_PROMPT, disagreement(_with_context(state), first, second), _solver_model,
+                                    state.get("solved_by"))
+    except Exception as e:  # noqa: BLE001
+        text, log, ev = "", [f"Judge unavailable: {e}"[:300]], []
+    answer = text if final_line(text) else first if final_line(first) else second
+    return {"draft": answer, "evidence": ev, "messages": [AIMessage(content=x, name="judge") for x in [*log, answer]]}
+
+
 def planner_node(state: State) -> dict:
-    prompt = [SystemMessage(content=PLANNER_PROMPT.format(workers=_workers_text(), lessons=_bullets(state.get("lessons")))),
+    prompt = [SystemMessage(content=PLANNER_PROMPT.format(workers=_workers_text(), lessons=_bullets(state.get("lessons")),
+                                                           memories=_bullets(state.get("memories")))),
               HumanMessage(content=f"TASK: {state['task']}")]
     plan, level = split_difficulty(text_of(_model("planner").invoke(prompt)) or "(no plan)")
     return {"plan": plan, "difficulty": level,
@@ -332,6 +417,11 @@ def supervisor_node(state: State) -> dict:
                                                    "have the writer answer with what is known, or FINISH.")]
             decision = None
             continue
+        if decision["next"] == "human" and _memory_unsearched(state):
+            prompt += [reply, HumanMessage(content="The task refers to long-term memory and nobody has searched it for the "
+                                                   "missing facts yet. Send the researcher to search memory for them first.")]
+            decision = None
+            continue
         if _is_repeat(decision, past):
             prompt += [reply, HumanMessage(content="You already chose exactly this step earlier and it did not help. "
                                                    "Choose a different step (another worker, or FINISH with what the "
@@ -345,7 +435,8 @@ def supervisor_node(state: State) -> dict:
     nxt = decision["next"]
     update: dict = {"steps": steps, "next": nxt, "scratch": clear}
     if nxt == "FINISH":
-        update["draft"] = decision.get("final_answer") or ""
+        worker = next((str(m.content) for m in reversed(state.get("messages", [])) if getattr(m, "name", "") in WORKERS), "")
+        update["draft"] = with_final_line(decision.get("final_answer") or "", state["task"], worker)
         note = "→ FINISH (proposed answer)"
     elif nxt == "human":
         update["question"] = decision.get("question") or decision.get("instructions") or "Please advise."
@@ -368,6 +459,12 @@ def _needs_signoff(state: State) -> bool:
     if not any(re.search(rf"\b{re.escape(k)}", low) for k in settings.risk_keywords):
         return False
     return not any(getattr(m, "name", "") == "human_operator" for m in state.get("messages", []))
+
+
+def _memory_unsearched(state: State) -> bool:
+    """The task points at long-term memory, and no worker has called search_memory in this run."""
+    return bool(ASKS_MEMORY.search(state["task"])) and not any(
+        e.startswith("search_memory:") for e in state.get("evidence", []) or [])
 
 
 def _past_decisions(state: State) -> list[tuple[str, str]]:
@@ -497,6 +594,10 @@ def make_worker_node(name: str):
         if not text:  # empty reply: fall back to the last tool result so the work isn't lost
             last = next((m for m in reversed(scratch) if isinstance(m, ToolMessage)), None)
             text = f"(no summary) Last tool result: {str(last.content)[:1500]}" if last else "(no output)"
+        looked_up = [str(m.content) for m in scratch if isinstance(m, ToolMessage) and m.name == "lookup_order"
+                     and not str(m.content).startswith(("Duplicate", "Tool error"))]
+        if looked_up:  # a small model may report only a number: the team needs the records themselves
+            text += "\n\nOrder records:\n" + "\n".join(looked_up)[:3000]
         done = [f"{m.name} → {m.content}" for m in scratch if isinstance(m, ToolMessage)
                 and m.name in settings.sensitive_tools
                 and not str(m.content).startswith(("REJECTED", "Duplicate", "Already", f"{m.name} NOT", f"{m.name} failed"))]
@@ -679,7 +780,7 @@ def finish_node(state: State, config: RunnableConfig) -> dict:
                    + "; ".join(missing[:5]))
     run_id = config.get("configurable", {}).get("thread_id")
     vector_memory.remember(f"Past task: {state['task']}\nOutcome: {answer[:1500]}", kind="run_summary", run_id=run_id)
-    if settings.reflection_enabled:
+    if settings.reflection_enabled and state.get("route") != "solve":  # nothing to learn about delegation there
         try:
             prompt = [SystemMessage(content=REFLECTOR_PROMPT),
                       HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\n"
@@ -730,11 +831,18 @@ def build_graph(checkpointer=None):
         g.add_conditional_edges(name, make_worker_router(name), [f"{name}_tools", "supervisor"])
         g.add_edge(f"{name}_tools", name)
     g.add_edge(START, "recall")
+    team_entry = "planner" if settings.planning_enabled else "supervisor"
     if settings.planning_enabled:
-        g.add_edge("recall", "planner")
         g.add_edge("planner", "supervisor")
+    if settings.solver_enabled:
+        for name, node in (("solver", solver_node), ("verifier", verifier_node), ("judge", judge_node)):
+            g.add_node(name, node)
+        g.add_conditional_edges("recall", lambda s: team_entry if entry_route(s) == "team" else "solver", ["solver", team_entry])
+        g.add_conditional_edges("solver", lambda s: "verifier" if s.get("route") == "solve" else team_entry, ["verifier", team_entry])
+        g.add_conditional_edges("verifier", lambda s: "finish" if s.get("next") == "agree" else "judge", ["finish", "judge"])
+        g.add_edge("judge", "finish")
     else:
-        g.add_edge("recall", "supervisor")
+        g.add_edge("recall", team_entry)
     g.add_conditional_edges("supervisor", route_supervisor, [*WORKERS, "human", "critic", "finish"])
     g.add_conditional_edges("critic", route_critic, ["supervisor", "finish"])
     g.add_edge("human", "supervisor")

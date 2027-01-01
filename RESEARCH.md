@@ -15,15 +15,17 @@ Each upgrade in v1.1 maps to a published result. All of it runs on free models: 
 | **Citation grounding check** | `graph.ungrounded_sources` | Gao et al., *Enabling LLMs to Generate Text with Citations* (ALCE, EMNLP 2023), [arXiv:2305.14627](https://arxiv.org/abs/2305.14627) | Every URL, arXiv id or paper title in the answer must appear in a tool result. If one doesn't, the critic asks for a revision without calling an LLM. This was added after a real run where a 3B model invented two papers. |
 | **Loop breaker** | `graph._is_repeat` | Cemri et al. (MAST), above | "Step repetition" is one of MAST's most common failure modes. The same delegation is refused when it repeats right away or for a third time, and so is the same question to the human a second time. |
 | **Least-privilege tools + risk gate** | `graph.tool_allowed`, `graph._needs_signoff` | — | `send_email`/`delete_memory` are only offered when the task asks for them. Tasks with money, legal or deletion keywords get human sign-off before any work, even if the model forgets to ask. |
+| **Two independent answers + judge** | `solver.py`, `graph.solver_node/verifier_node/judge_node` | Wang et al., *Self-Consistency* (ICLR 2023), [arXiv:2203.11171](https://arxiv.org/abs/2203.11171); Du et al., *Multiagent Debate* (ICML 2024), [arXiv:2305.14325](https://arxiv.org/abs/2305.14325) | Different free models rarely make the same mistake. Agreement ends the run in about 4 requests, and only a disagreement costs a judge. |
+| **Program-aided answers** | `tools.run_python`, `sandbox.py` | Gao et al., *PAL* (ICML 2023), [arXiv:2211.10435](https://arxiv.org/abs/2211.10435) | Arithmetic, counting, dates and tables are computed in a sandboxed Python process. |
 | **arXiv tool** | `tools.arxiv_search` | — | The researcher can find and cite papers through the free arXiv API. |
 
 ## Free models (checked December 2026)
 
 | Provider | Free tier (no card) | Strong model (planner/supervisor/critic) | Fast model (workers) |
 |---|---|---|---|
-| Groq | ~30 req/min, ~1,000 req/day | `openai/gpt-oss-120b` | `openai/gpt-oss-20b` (or `llama-3.3-70b-versatile`) |
+| Groq | 100 req/day per model, 8K tokens/min, 200K tokens/day (measured) | `openai/gpt-oss-120b` | `openai/gpt-oss-20b` (or `llama-3.3-70b-versatile`) |
 | Cerebras | ~30 req/min, ~1M tokens/day | `gpt-oss-120b` | `qwen-3.8-27b` |
-| Google AI Studio | ~5–15 req/min | `gemini-3.8-flash` | `gemini-3.8-flash` |
+| Google AI Studio | Flash: 5 req/min, 20/day per model. Flash-Lite: 15 req/min, about 500/day per model (measured) | `gemini-3.8-flash` | `gemini-3.8-flash` |
 | OpenRouter | 20 req/min, 50 req/day | `openai/gpt-oss-120b:free` | `meta-llama/llama-3.3-70b-instruct:free` |
 | Ollama (local) | unlimited, offline | `qwen3:8b` (needs ~8 GB RAM) | same |
 
@@ -63,3 +65,25 @@ Groq free tier (GPT-OSS 120B/20B), with Gemini as the fallback, December 2026. T
 | **total** | | **9/11** (mean 0.923) | **11/11** (mean 1.0) |
 
 Only the refund tasks changed. Before, the agents had no order system, so they could only *say* they would refund. Now they look the order up, the human approves, and the refund is recorded. The over-age order is refused by policy before anyone is asked. On Groq's strongest free models every other task already passed. **The set is now saturated**, so the next step is a harder tier of tasks (longer research chains, conflicting sources, multi-constraint planning) to keep measuring progress.
+
+## Hard set: 500 questions
+
+Free Groq and Gemini models only, 30 December 2026 to 1 January 2027, graded by code. Raw answers: `evals/results/hard-test-final.jsonl`.
+
+| Source | Correct | Accuracy |
+|---|---|---|
+| Generated business and tool questions | 120/120 | 100.0% |
+| BIG-Bench Hard | 127/130 | 97.7% |
+| MATH level 5 | 107/110 | 97.3% |
+| MMLU-Pro (10 options) | 114/140 | 81.4% |
+| **All** | **468/500** | **93.6%** (95% interval about 91% to 95%) |
+
+Average: 5.5 model requests and 99 seconds per question, including waits for rate limits.
+
+On practice questions, main scored 8/14 (57%) and this version 81/88 (92%), with fixes landing during that practice run. Main was not run on the 500, so there is no before/after number for the full set.
+
+How to read the score:
+- The first 52 questions were run once with an earlier version (46/52). That trial exposed the weak memory and order lookups, which were then fixed using separate practice questions, and the test restarted from question 1. Without those 52 the score is 419/448 (93.5%).
+- The app code did not change during the final run. The grader did once: it rejected the correct mixed number `1 4/5`. All saved answers were re-graded and only that result changed.
+- At least three misses are errors in the public answer keys (`bbh-date_understanding-23`, `bbh-geometric_shapes-59`, `bbh-geometric_shapes-72`). Two more questions are faulty: `mmlupro-574` works out to $21.11, which is not an option, and `mmlupro-10817` lists the same correct answer twice (G and H). All five still count as wrong here.
+- The weakest subjects are law, history and "other" in MMLU-Pro (6/10 each, so small samples). These need recalled knowledge, where running code does not help.

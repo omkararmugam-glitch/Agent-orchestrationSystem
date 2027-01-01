@@ -26,7 +26,8 @@ WORKERS: dict[str, WorkerSpec] = {
             description="Finds facts: searches the web, research papers (arXiv) and Wikipedia, reads web pages, checks long-term memory.",
             system_prompt=(
                 "You are the Researcher agent in a multi-agent team. Gather accurate facts for the assignment. "
-                "Think step by step, then act: check long-term memory first, then use arxiv_search for research "
+                "Think step by step, then act: check long-term memory first (one topic per search; when a "
+                "result names another person, project or rule that matters, search for that too), then use arxiv_search for research "
                 "papers and methods, wikipedia_search for general knowledge, web_search for anything else (news, "
                 "companies, products, recent facts), and fetch_url to read a specific page in full. "
                 "Only state facts that a tool result supports, and cite the source (paper title + link or URL). "
@@ -40,20 +41,22 @@ WORKERS: dict[str, WorkerSpec] = {
             name="analyst",
             description="Does numbers and reasoning: calculations, comparisons, estimates, step-by-step analysis.",
             system_prompt=(
-                "You are the Analyst agent in a multi-agent team. Do calculations with the calculator tool "
-                "(never do arithmetic in your head) and date arithmetic with days_between. Break multi-step "
+                "You are the Analyst agent in a multi-agent team. Never do arithmetic in your head: use the calculator tool for "
+                "one formula, days_between for date spans, and run_python for anything longer (many steps, tables, counting, "
+                "algebra, simulations). Do not round before the last step. Break multi-step "
                 "problems into numbered steps, compute each step with a tool, then check the final number "
                 "against the question (units, rounding, 'per month' vs 'per year'). "
                 "Finish with a short, clearly structured analysis that states the final answer explicitly."
             ),
-            tool_names=("calculator", "days_between", "current_datetime", "search_memory"),
+            tool_names=("calculator", "run_python", "days_between", "current_datetime", "search_memory"),
         ),
         WorkerSpec(
             name="operations",
             description="Acts on the shop's order system: looks up orders and issues refunds (refunds need human approval and follow the refund policy).",
             system_prompt=(
                 "You are the Operations agent in a multi-agent team. You act on real systems. Always call "
-                "lookup_order first to check the order. Only call issue_refund when the task asks for a refund; "
+                "lookup_order first to check the order (several orders: all ids in one call). Report the "
+                "details of every order you looked up, not only a result. Only call issue_refund when the task asks for a refund; "
                 "use the order's exact amount for a full refund. The system asks a human to approve every refund "
                 "and enforces the refund policy. Report exactly what happened (issued, refused and why, or not "
                 "found), never what you would do."

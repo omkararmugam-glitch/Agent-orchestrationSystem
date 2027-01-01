@@ -36,7 +36,7 @@ class OfflineChatModel(BaseChatModel):
 
     def _generate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs) -> ChatResult:
         fn = {"supervisor": self._supervisor, "planner": self._planner, "critic": self._critic,
-              "reflector": self._reflector}.get(self.role, self._worker)
+              "reflector": self._reflector, "solver": lambda _: AIMessage(content="NEEDS_TEAM")}.get(self.role, self._worker)
         return ChatResult(generations=[ChatGeneration(message=fn(messages))])
 
     # ------------------------------------------------------------ planner / critic / reflector

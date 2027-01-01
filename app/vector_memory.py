@@ -241,21 +241,40 @@ def score(distance: float, meta: dict, now: datetime | None = None) -> float:
             + WEIGHTS["importance"] * importance)
 
 
+_STOP = set("a an and are as at be been by do does did for from had has have how i in is it its me my of on or our s that the their "
+            "this to was we were what when where which who whose will with you your".split())
+
+
+def _words(text: str) -> set[str]:
+    """Content words, crudely stemmed ("rates" ~ "rate", "paid" is left alone)."""
+    return {re.sub(r"(?:ing|ed|es|s|e)$", "", t) if len(t) > 4 else t for t in _TOKEN.findall(text.lower()) if t not in _STOP}
+
+
 def recall(query: str, k: int = 4, max_distance: float = 0.85, kinds: set[str] | None = None,
-           exclude_kinds: set[str] | None = None) -> list[dict]:
-    """Retrieve memories by semantic similarity, then re-rank by relevance + recency + importance."""
+           exclude_kinds: set[str] | None = None, broad: bool = False) -> list[dict]:
+    """Retrieve memories by semantic similarity, then re-rank by relevance + recency + importance.
+
+    `broad` is for an explicit search: a memory that shares any content word with the query also counts. The built-in
+    embedder only sees exact words, so a longer query could otherwise score every relevant memory below the cut-off."""
     store = _store()
     n = store.count()
     if n == 0:
         return []
     try:
-        rows = store.query(query, min(max(k * 3, 10), n), kinds=kinds, exclude_kinds=exclude_kinds)
+        rows = store.query(query, min(max(k * 3, 60 if broad else 10), n), kinds=kinds, exclude_kinds=exclude_kinds)
     except Exception:  # noqa: BLE001  (e.g. no document matches the filter)
         return []
     now = datetime.now(timezone.utc)
     cands = []
-    for i, doc, meta, dist in rows:
-        if dist > max_distance:
+    wanted = _words(query) if broad else set()
+    docs = [_words(doc) for _, doc, _, _ in rows] if broad else [set()] * len(rows)
+    # Rare words count more: in "total pay of Zara", "Zara" says far more than "total".
+    weight = {w: math.log(1 + len(rows) / df) for w in wanted if (df := sum(w in d for d in docs))}
+    for (i, doc, meta, dist), words in zip(rows, docs):
+        shared = sum(weight[w] for w in weight if w in words)
+        if shared:
+            dist = min(dist, 1.0 - shared / (sum(weight.values()) + 0.5))
+        elif dist > max_distance:
             continue
         cands.append({"id": i, "text": doc, "distance": round(dist, 3), **meta,
                       "score": round(score(dist, meta, now), 3)})
@@ -275,6 +294,23 @@ def recall(query: str, k: int = 4, max_distance: float = 0.85, kinds: set[str] |
         except Exception:  # noqa: BLE001  (best effort)
             pass
     return top
+
+
+def recall_linked(query: str, k: int = 8, exclude_kinds: set[str] | None = None) -> list[dict]:
+    """Multi-hop recall: "Asha works on Orion" leads to the memories about Orion, which the question never mentions.
+    Names found in the first results, but not in the query, are looked up once more (as in IRCoT, Trivedi et al., 2023)."""
+    found = recall(query, k=k, exclude_kinds=exclude_kinds, broad=True)
+    hits, rest = found[:max(2, k // 2)], found[max(2, k // 2):]  # leave room for the second hop
+    known = _words(query)
+    names = [n for h in hits for n in re.findall(r"\b[A-Z][a-zA-Z0-9]{2,}\b", h["text"]) if not _words(n) <= known]
+    seen = {h["id"] for h in hits}
+    linked = [h for n in list(dict.fromkeys(names))[:8] for h in recall(n, k=3, exclude_kinds=exclude_kinds, broad=True)
+              if re.search(rf"\b{re.escape(n)}\b", h["text"])]
+    for h in linked + rest:
+        if h["id"] not in seen and len(hits) < k:
+            seen.add(h["id"])
+            hits.append(h)
+    return hits
 
 
 def forget(mem_id: str) -> None:

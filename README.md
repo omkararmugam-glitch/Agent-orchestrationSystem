@@ -28,6 +28,16 @@ A multi-agent system with **supervisor delegation, tool use, persistent memory a
    * sensitive tools pause the run for human approval before they execute
 ```
 
+Self-contained questions (maths, logic, exam questions, data in the prompt) take a shorter route first:
+
+```
+recall ─► solver ─► verifier (another free model, answers from scratch) ─ same answer ─► finish
+             │            └─ different answers ─► judge ─► finish
+             └─ needs research, memory, an order, an email… ─► planner and the full team above
+```
+
+* **Solver, verifier, judge** – each can run Python in a locked-down sandbox (`run_python`: maths modules only, no files, network or keys), \
+so results are computed instead of guessed. Set `SOLVER_ENABLED=false` to always use the full team.
 * **Supervisor delegation** – the supervisor LLM picks exactly one next step (a worker, `human`, or `FINISH`) and writes instructions. It never does the work itself. A step budget (`MAX_SUPERVISOR_STEPS`) escalates to a human instead of looping forever.
 * **Planning and self-critique** – a planner writes a 2–5 step plan first, and a critic checks every proposed final answer before it is accepted. Both use the strongest free model. After each run, a reflector stores a one-sentence *lesson* that similar future runs recall. See [RESEARCH.md](RESEARCH.md) for the papers.
 * **Tool use** – each worker runs its own tool loop with a private scratchpad, and only the result goes back into the shared team transcript.
@@ -135,6 +145,19 @@ python -m evals.run --label local --provider ollama --model qwen2.5:3b   # free,
 python -m evals.run --provider offline --skip-web                        # smoke test, no AI
 ```
 Each run prints a table and writes `evals/results/<label>.json` (pass/fail per check, seconds, LLM calls, human questions). See RESEARCH.md for before/after scores.
+
+### Hard set: 500 questions
+
+`evals/hard/test.jsonl` has 500 hard questions with known answers: MATH level 5 (110), MMLU-Pro 10-option exam questions in 14 subjects (140), BIG-Bench Hard logic tasks (130) and 120 generated business and tool questions (finance, working days, tables, memory, orders, routes, code tracing) whose answers are computed by code. `dev.jsonl` has 106 other questions and `dev-tools.jsonl` 20 more memory and order questions: develop on those, and use the 500 only to measure. Grading is done by code, never by a model.
+
+```bash
+pip install math-verify                                                       # only for grading
+python -m evals.hard.run --set dev  --label my-change --provider groq --fallback gemini
+python -m evals.hard.run --set test --label v1 --provider groq --fallback gemini   # run again to resume
+```
+**Result: 468 of 500 correct (93.6%)** on free models only; see RESEARCH.md for the breakdown and its limits.
+
+A question takes about 5 model requests, so 500 questions need roughly 2 to 3 days of the free Groq + Gemini limits. The run saves after every question and continues where it stopped. Questions that could not run because the quotas were used up stay pending and are not scored.
 
 ## Tests
 ```bash

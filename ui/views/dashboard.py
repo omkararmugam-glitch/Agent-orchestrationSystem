@@ -44,10 +44,11 @@ with left:
 with right:
     st.markdown("#### 🧑‍🤝‍🧑 The team")
     info = api.system_info() or {}
-    for w in ["planner", "supervisor", "researcher", "analyst", "writer", "critic"]:
+    for w in ["solver", "planner", "supervisor", "researcher", "analyst", "writer", "critic"]:
         icon, label, color = AGENTS[w]
         spec = next((x for x in info.get("workers", []) if x["name"] == w), None)
         desc = spec["description"] if spec else {
+            "solver": "Answers self-contained questions directly. A second model re-solves them, and a judge settles any disagreement.",
             "planner": "Writes a short numbered plan before any work starts.",
             "supervisor": "Routes each step to one agent, or asks the human.",
             "critic": "Checks the final answer and sends it back if something is wrong.",
