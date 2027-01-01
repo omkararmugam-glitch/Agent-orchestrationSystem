@@ -82,6 +82,7 @@ No server needed: when the Streamlit app can't reach a backend, it runs the agen
 4. Under **Advanced settings → Secrets**, paste:
    ```toml
    GROQ_API_KEY = "gsk_..."   # free, no credit card: https://console.groq.com/keys
+   APP_PASSWORD = "choose-a-long-password"   # only you can approve; visitors can look and try it
    ```
    With only this key, every role uses Groq. Without it, the app uses the offline rule-based model. See `.streamlit/secrets.toml.example` for the optional settings, such as extra free providers and a fallback chain.
 5. Click **Deploy**. To change secrets later, open **App settings → Secrets**. The app restarts by itself.
@@ -89,6 +90,23 @@ No server needed: when the Streamlit app can't reach a backend, it runs the agen
 Notes: in built-in mode, data lives on the app's temporary disk by default, which is wiped when Streamlit Cloud restarts or puts the app to sleep.
 
 **To keep everything across restarts**, create a free Postgres database on [Neon](https://neon.com) (free plan: 1 GB per project) or Supabase, and add its connection string as the `DATABASE_URL` secret. Runs, paused runs waiting for a human, the outbox, refunds and long-term memory then all live in Postgres. Memory uses a `memories` table there (`MEMORY_BACKEND=auto` picks it whenever `DATABASE_URL` is Postgres). Or run `docker compose` for your own Postgres and Chroma. Set `API_URL` in secrets to use a separate backend instead, and set `EMBEDDED = "true"` to force built-in mode.
+
+## Login
+
+Set `APP_PASSWORD` before you share a link to the app, in `.env` or in Streamlit's secrets. Use a long one.
+
+| | Visitor | Owner |
+|---|---|---|
+| Look at runs, requests, memory and the outbox | ✅ | ✅ |
+| Start a run | ✅ up to `VISITOR_RUNS_PER_DAY` (default 20, shared by all visitors) | ✅ no limit |
+| Approve, reject or answer a request | ❌ | ✅ |
+| Delete runs, add or delete memories | ❌ | ✅ |
+
+The owner logs in from the sidebar. Refreshing the page logs you out. API calls send the password as `Authorization: Bearer <password>`. Without `APP_PASSWORD` there is no login and everyone is the owner, which is only right on your own computer. Visitors can read every run, so don't put private information in a public demo.
+
+## Crash recovery
+
+A working run marks itself as alive every 15 seconds. When a run shows no sign of life for 90 seconds, the app continues it from its last saved step, so expect a wait of up to about two and a half minutes after a restart. After three recoveries the run is marked as failed. On Streamlit Cloud this needs a hosted `DATABASE_URL`, because the default disk is wiped on a restart.
 
 ## Frontend
 
@@ -124,6 +142,7 @@ The theme is in `.streamlit/config.toml`. The UI only talks to the API (`API_URL
 | GET/POST/DELETE | `/memories` | browse, search (`?q=`), add or delete long-term memory |
 | GET | `/outbox` | emails sent after approval (demo stub) |
 | POST/DELETE | `/runs/{id}/rerun`, `/runs/{id}` | start the same task again, delete a finished run |
+| GET | `/me` | owner or visitor, and whether a login is set |
 | GET | `/system`, `/stats` | configuration and counts for the dashboard |
 
 ## Evals: measure every change
@@ -154,6 +173,8 @@ A question takes about 5 model requests, so 500 questions need roughly 2 to 3 da
 ```bash
 pytest -q
 ```
+GitHub Actions runs the tests on every pull request, on SQLite and on PostgreSQL. To run them on your own PostgreSQL, set `TEST_DATABASE_URL` to an empty test database.
+
 End-to-end tests run on the free offline model: delegation, memory recall across runs, question escalation (approve and decline), tool approval and rejection, the API flow, and a check that paid providers are refused. `tests/test_research_features.py` covers the planner, the bounded critic loop, Reflexion lessons, memory re-ranking, transcript compaction, the OpenRouter `:free` guard and the arXiv parser.
 
 ## Project layout
@@ -162,6 +183,9 @@ app/
   graph.py        LangGraph graph: planner, supervisor, workers, critic, interrupts
   agents.py       worker roster, prompts, tool sets
   solver.py       direct route for self-contained questions: solver, verifier, judge
+  actions.py      checks that an answer only claims what the tools really did
+  auth.py         owner password and visitor limits
+  safe_http.py    opens public web pages only
   sandbox.py      locked-down process that runs the agents' Python
   payments.py     demo orders, refunds and the refund policy
   tools.py        calculator, wikipedia_search, fetch_url, memory, send_email…
@@ -170,7 +194,7 @@ app/
   vector_memory.py ChromaDB long-term memory
   db.py           SQLAlchemy models (Postgres/SQLite)
   checkpoint.py   LangGraph checkpointer (Postgres/SQLite)
-  runner.py       runs/resumes a graph, logs events, records escalations
+  runner.py       runs/resumes a graph, logs events, records escalations, recovers runs after a crash
   worker.py       Celery app and tasks
   api.py          FastAPI backend
 ui/streamlit_app.py  Streamlit entry point (navigation, sidebar)

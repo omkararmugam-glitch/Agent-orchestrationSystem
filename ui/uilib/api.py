@@ -92,7 +92,7 @@ def _request(method: str, path: str, **kw):
             detail = r.json().get("detail", r.text)
         except ValueError:
             detail = r.text
-        raise ApiError(f"{method} {path} failed ({r.status_code}): {detail}")
+        raise ApiError(detail if r.status_code == 429 else f"{method} {path} failed ({r.status_code}): {detail}")
     return r.json()
 
 
