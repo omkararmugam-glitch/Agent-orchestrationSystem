@@ -200,10 +200,54 @@ def generated(per_type: int, seed: int, tag: str) -> list[dict]:
     return out
 
 
+def more_math(src: Path) -> list[dict]:
+    """Level 5 questions of the full MATH test set that are not in MATH-500 (math_<subject>.parquet files)."""
+    import pyarrow.parquet as pq
+
+    used = {json.loads(x)["problem"].strip() for x in (src / "math.jsonl").read_text().splitlines()}
+    out = []
+    for f in sorted(src.glob("math_*.parquet")):
+        for i, r in enumerate(pq.read_table(f).to_pylist()):
+            boxed = r["solution"].rfind("\\boxed{")
+            if r["level"] != "Level 5" or r["problem"].strip() in used or boxed < 0:
+                continue
+            start = end = boxed + len("\\boxed{")
+            depth = 1
+            while depth and end < len(r["solution"]):
+                depth += {"{": 1, "}": -1}.get(r["solution"][end], 0)
+                end += 1
+            out.append(q(f"math2-{f.stem.removeprefix('math_')}-{i}", "MATH level 5", r["type"],
+                         r["problem"] + END + "<the exact answer>", r["solution"][start:end - 1], "math"))
+    return out
+
+
+def second_round(src: Path) -> None:
+    """test2.jsonl (500 new questions, same mix) and dev2.jsonl (190 new practice questions). No overlap with round one."""
+    seen = {json.loads(x)["id"] for n in ("test", "dev") for x in (HERE / f"{n}.jsonl").read_text().splitlines()}
+    rng = random.Random(20270101)
+    math = more_math(src)
+    rng.shuffle(math)
+    test, dev = math[:110], math[110:150]
+    for pool, n_test, n_dev in ((mmlu_questions(src), 10, 10), (bbh_questions(src), 13, 1)):
+        for key in sorted(pool):
+            pick = rng.sample([x for x in pool[key] if x["id"] not in seen], n_test + n_dev)
+            test += pick[:n_test]
+            dev += pick[n_test:]
+    test += generated(15, 5, "test2")
+    for name, rows in (("test2", test), ("dev2", dev)):
+        assert len({x["id"] for x in rows}) == len(rows) and not seen & {x["id"] for x in rows}
+        rng.shuffle(rows)
+        (HERE / f"{name}.jsonl").write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows))
+        print(name, len(rows))
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--sources", required=True, type=Path)
+    p.add_argument("--second-round", action="store_true", help="build test2/dev2 instead of test/dev")
     a = p.parse_args()
+    if a.second_round:
+        return second_round(a.sources)
     rng = random.Random(20261229)
     math = math_questions(a.sources)
     rng.shuffle(math)

@@ -126,7 +126,7 @@ def report(rows: list[dict], total: int) -> str:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--set", default="dev", choices=["dev", "dev-tools", "test"])
+    p.add_argument("--set", default="dev", choices=["dev", "dev-tools", "dev2", "test", "test2"])
     p.add_argument("--label", required=True)
     p.add_argument("--provider", default="offline")
     p.add_argument("--fallback", default="")
