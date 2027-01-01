@@ -112,6 +112,10 @@ class Settings:
     # Optional free search API with a free tier (no card). Without it, web_search uses DuckDuckGo's HTML page.
     tavily_api_key: str = field(default_factory=lambda: _env("TAVILY_API_KEY"))
 
+    # Login (see app/auth.py). Empty = no login, everyone can approve: fine on your own computer, not on a public link.
+    app_password: str = field(default_factory=lambda: _env("APP_PASSWORD"))
+    visitor_runs_per_day: int = field(default_factory=lambda: int(_env("VISITOR_RUNS_PER_DAY", "20")))
+
     @property
     def uses_postgres(self) -> bool:
         return self.database_url.startswith("postgresql")

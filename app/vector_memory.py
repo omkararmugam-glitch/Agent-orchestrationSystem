@@ -10,6 +10,7 @@ import math
 import re
 import uuid
 from datetime import datetime, timezone
+import threading
 from functools import lru_cache
 
 import chromadb
@@ -186,9 +187,17 @@ def backend_name() -> str:
     return b
 
 
+_store_lock = threading.Lock()
+
+
 @lru_cache
-def _store():
+def _open_store():
     return SqlStore() if backend_name() == "sql" else ChromaStore()
+
+
+def _store():
+    with _store_lock:  # ChromaDB fails when two runs open it at the same moment
+        return _open_store()
 
 
 def _key(text: str) -> str:

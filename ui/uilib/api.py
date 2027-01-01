@@ -77,6 +77,8 @@ def mode() -> str:
 
 def _request(method: str, path: str, **kw):
     be = _backend()
+    if password := st.session_state.get("password"):
+        kw["headers"] = {"Authorization": f"Bearer {password}"}
     try:
         if be["mode"] == "embedded":
             r = be["client"].request(method, path, **kw)
@@ -129,6 +131,23 @@ def models_info() -> dict | None:
         return get("/models")
     except ApiError:
         return None
+
+
+def log_in(password: str) -> bool:
+    """Keep the password for this browser session if the backend accepts it."""
+    st.session_state["password"] = password.strip()
+    try:
+        if get("/me")["owner"]:
+            return True
+    except ApiError:
+        pass
+    st.session_state.pop("password", None)
+    return False
+
+
+def is_owner() -> bool:
+    """Visitors can look around and start runs; the owner can also approve, answer and delete (see app/auth.py)."""
+    return bool(st.session_state.get("owner"))
 
 
 def where() -> str:

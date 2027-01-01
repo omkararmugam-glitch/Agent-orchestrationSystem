@@ -3,6 +3,7 @@ short-term memory, which is what lets a paused run resume later in a different w
 from __future__ import annotations
 
 import sqlite3
+import threading
 from functools import lru_cache
 
 from app.config import DATA_DIR, settings
@@ -12,12 +13,15 @@ from app.config import DATA_DIR, settings
 def get_checkpointer():
     if settings.uses_postgres:
         from langgraph.checkpoint.postgres import PostgresSaver
-        from psycopg import Connection
         from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
 
         url = settings.database_url.replace("postgresql+psycopg://", "postgresql://")
-        conn = Connection.connect(url, autocommit=True, prepare_threshold=0, row_factory=dict_row)
-        saver = PostgresSaver(conn)
+        # A pool that checks each connection first: hosted databases (Neon) close idle ones, and a single connection that
+        # was closed would make every later run fail until a restart.
+        pool = ConnectionPool(url, min_size=1, max_size=5, check=ConnectionPool.check_connection, open=True,
+                              kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row})
+        saver = PostgresSaver(pool)
     else:
         from langgraph.checkpoint.sqlite import SqliteSaver
 
@@ -27,7 +31,15 @@ def get_checkpointer():
 
 
 @lru_cache
-def get_graph():
+def _build():
     from app.graph import build_graph
 
     return build_graph(get_checkpointer())
+
+
+_build_lock = threading.Lock()
+
+
+def get_graph():
+    with _build_lock:  # two runs that start together must share one graph and one database connection
+        return _build()

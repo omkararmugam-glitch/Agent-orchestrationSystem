@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app.config import settings
 from app.db import Order, Refund, SessionLocal
@@ -45,44 +45,58 @@ def seed_demo_orders() -> None:
         pass
 
 
-def refunded_total(order_id: str) -> float:
-    with SessionLocal() as s:
-        return float(s.scalar(select(func.coalesce(func.sum(Refund.amount), 0.0)).where(Refund.order_id == order_id)))
+def _refunded(s, order_id: str) -> float:
+    return float(s.scalar(select(func.coalesce(func.sum(Refund.amount), 0.0)).where(Refund.order_id == order_id)))
+
+
+def _lookup(s, order_id: str) -> dict | None:
+    o = s.get(Order, order_id.strip().lstrip("#"))
+    if o is None:
+        return None
+    d = o.to_dict()
+    age = (datetime.now(timezone.utc) - _aware(datetime.fromisoformat(d["created_at"]))).days
+    d.update(age_days=age, refunded=_refunded(s, d["id"]), refundable=age <= settings.refund_window_days)
+    return d
+
+
+def _check(o: dict | None, order_id: str, amount: float) -> str | None:
+    if o is None:
+        return f"Order {order_id} does not exist."
+    if not amount > 0 or amount == float("inf"):  # "not >" also refuses NaN
+        return "The refund amount must be positive."
+    if o["age_days"] > settings.refund_window_days:
+        return (f"Refund refused by policy: order {o['id']} is {o['age_days']} days old and refunds are only "
+                f"allowed within {settings.refund_window_days} days of purchase.")
+    left = round(o["amount"] - o["refunded"], 2)
+    if amount - left > 0.005:
+        return f"Refund refused: only {left:.2f} of order {o['id']} ({o['amount']:.2f}) can still be refunded."
+    return None
 
 
 def lookup(order_id: str) -> dict | None:
     with SessionLocal() as s:
-        o = s.get(Order, order_id.strip().lstrip("#"))
-        if o is None:
-            return None
-        d = o.to_dict()
-    age = (datetime.now(timezone.utc) - _aware(datetime.fromisoformat(d["created_at"]))).days
-    d.update(age_days=age, refunded=refunded_total(d["id"]),
-             refundable=age <= settings.refund_window_days)
-    return d
+        return _lookup(s, order_id)
 
 
 def check_refund(order_id: str, amount: float) -> tuple[dict | None, str | None]:
     """(order, problem). problem is None when the refund is allowed by policy."""
     o = lookup(order_id)
-    if o is None:
-        return None, f"Order {order_id} does not exist."
-    if amount <= 0:
-        return o, "The refund amount must be positive."
-    if o["age_days"] > settings.refund_window_days:
-        return o, (f"Refund refused by policy: order {o['id']} is {o['age_days']} days old and refunds are only "
-                   f"allowed within {settings.refund_window_days} days of purchase.")
-    left = round(o["amount"] - o["refunded"], 2)
-    if amount - left > 0.005:
-        return o, f"Refund refused: only {left:.2f} of order {o['id']} ({o['amount']:.2f}) can still be refunded."
-    return o, None
+    return o, _check(o, order_id, amount)
 
 
 def refund(order_id: str, amount: float, reason: str, run_id: str | None) -> str:
-    o, problem = check_refund(order_id, amount)
-    if problem:
-        return problem
+    oid = order_id.strip().lstrip("#")
     with SessionLocal.begin() as s:
-        s.add(Refund(run_id=run_id, order_id=o["id"], amount=round(amount, 2), reason=reason))
-    return (f"Refund issued: {amount:.2f} to {o['customer']} for order {o['id']} (demo ledger, no real money moved). "
+        # Writing to the order first locks it (the row in Postgres, the file in SQLite) until this refund is saved. Two refunds
+        # at the same moment then run one after the other, and the second one sees what the first already paid back.
+        s.execute(update(Order).where(Order.id == oid).values(status=Order.status))
+        o = _lookup(s, oid)
+        # A run that continues after a crash may repeat its last step: that must not pay twice.
+        repeated = o and run_id and s.scalar(select(Refund.id).where(
+            Refund.run_id == run_id, Refund.order_id == oid, func.abs(Refund.amount - amount) < 0.005).limit(1))
+        if not repeated:
+            if problem := _check(o, order_id, amount):
+                return problem
+            s.add(Refund(run_id=run_id, order_id=oid, amount=round(amount, 2), reason=reason))
+    return (f"Refund issued: {amount:.2f} to {o['customer']} for order {oid} (demo ledger, no real money moved). "
             "It is done; do not issue it again.")

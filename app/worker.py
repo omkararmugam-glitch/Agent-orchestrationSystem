@@ -30,3 +30,10 @@ def resume_agents(run_id: str, response: dict) -> str:
     from app.runner import resume_run
 
     return resume_run(run_id, response)
+
+
+@celery_app.task(name="agents.recover")
+def recover_agents(run_id: str) -> str:
+    from app.runner import recover_run
+
+    return recover_run(run_id)

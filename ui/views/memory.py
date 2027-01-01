@@ -17,11 +17,11 @@ cols[0].metric("All memories", stats.get("memories_total", 0))
 for col, (k, (icon, label, _)) in zip(cols[1:], KIND.items()):
     col.metric(f"{icon} {PLURAL[k]}", kinds.get(k, 0))
 
-with st.expander("➕ Teach the agents a fact", expanded=False):
+with st.expander("➕ Teach the agents a fact" + ("" if api.is_owner() else " (owner only)"), expanded=False):
     with st.form("addmem", clear_on_submit=True, border=False):
         new = st.text_area("Fact", height=70, placeholder="e.g. Our support email is help@example.com",
                            label_visibility="collapsed")
-        if st.form_submit_button("Save to memory", type="primary") and new.strip():
+        if st.form_submit_button("Save to memory", type="primary", disabled=not api.is_owner()) and new.strip():
             api.post("/memories", {"text": new})
             st.toast("Saved.", icon="🧠")
             st.rerun()
@@ -50,7 +50,7 @@ for m in mems:
                 meta.append(f"score **{m['score']:.2f}**")
             st.markdown(" · ".join(x for x in meta if x))
             st.markdown(m["text"])
-        if b.button("🗑️", key=f"del-{m['id']}", help="Forget this memory"):
+        if b.button("🗑️", key=f"del-{m['id']}", help="Forget this memory", disabled=not api.is_owner()):
             api.delete(f"/memories/{m['id']}")
             st.toast("Forgotten.", icon="🗑️")
             st.rerun()

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import httpx
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
+from sqlalchemy import select
 
 from app import vector_memory
 from app.db import OutboxEmail, SessionLocal
@@ -227,9 +228,10 @@ def issue_refund(order_id: str, amount: float, reason: str, config: RunnableConf
 @tool
 def fetch_url(url: str) -> str:
     """Download a web page and return its visible text (first 4000 characters)."""
+    from app.safe_http import get_text
+
     try:
-        r = httpx.get(url, headers=_UA, timeout=20, follow_redirects=True)
-        text = re.sub(r"(?s)<(script|style).*?</\1>", " ", r.text)
+        text = re.sub(r"(?s)<(script|style).*?</\1>", " ", get_text(url, _UA))
         text = re.sub(r"<[^>]+>", " ", text)
         return re.sub(r"\s+", " ", text).strip()[:4000]
     except Exception as e:  # noqa: BLE001
@@ -267,7 +269,11 @@ def delete_memory(memory_id: str) -> str:
 def send_email(to: str, subject: str, body: str, config: RunnableConfig) -> str:
     """Send an email. SENSITIVE: requires human approval. (Demo: stored in the outbox table.)"""
     with SessionLocal.begin() as s:
-        s.add(OutboxEmail(run_id=_run_id(config), to=to, subject=subject, body=body))
+        # A run that continues after a crash may repeat its last step: the same email is never sent twice by one run.
+        mine = select(OutboxEmail.id).where(OutboxEmail.run_id == _run_id(config), OutboxEmail.to == to,
+                                            OutboxEmail.subject == subject, OutboxEmail.body == body)
+        if s.scalar(mine.limit(1)) is None:
+            s.add(OutboxEmail(run_id=_run_id(config), to=to, subject=subject, body=body))
     return f"Email to {to} sent (demo: stored in the outbox). It is done; do not send it again."
 
 
