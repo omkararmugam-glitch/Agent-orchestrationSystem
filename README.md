@@ -155,7 +155,9 @@ pip install math-verify                                                       # 
 python -m evals.hard.run --set dev  --label my-change --provider groq --fallback gemini
 python -m evals.hard.run --set test --label v1 --provider groq --fallback gemini   # run again to resume
 ```
-A question takes about 4 model requests, so 500 questions need roughly 2 to 3 days of the free Groq + Gemini limits. The run saves after every question and continues where it stopped. Questions that could not run because the quotas were used up stay pending and are not scored.
+**Result: 468 of 500 correct (93.6%)** on free models only; see RESEARCH.md for the breakdown and its limits.
+
+A question takes about 5 model requests, so 500 questions need roughly 2 to 3 days of the free Groq + Gemini limits. The run saves after every question and continues where it stopped. Questions that could not run because the quotas were used up stay pending and are not scored.
 
 ## Tests
 ```bash

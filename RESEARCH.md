@@ -65,3 +65,25 @@ Groq free tier (GPT-OSS 120B/20B), with Gemini as the fallback, December 2026. T
 | **total** | | **9/11** (mean 0.923) | **11/11** (mean 1.0) |
 
 Only the refund tasks changed. Before, the agents had no order system, so they could only *say* they would refund. Now they look the order up, the human approves, and the refund is recorded. The over-age order is refused by policy before anyone is asked. On Groq's strongest free models every other task already passed. **The set is now saturated**, so the next step is a harder tier of tasks (longer research chains, conflicting sources, multi-constraint planning) to keep measuring progress.
+
+## Hard set: 500 questions
+
+Free Groq and Gemini models only, 30 December 2026 to 1 January 2027, graded by code. Raw answers: `evals/results/hard-test-final.jsonl`.
+
+| Source | Correct | Accuracy |
+|---|---|---|
+| Generated business and tool questions | 120/120 | 100.0% |
+| BIG-Bench Hard | 127/130 | 97.7% |
+| MATH level 5 | 107/110 | 97.3% |
+| MMLU-Pro (10 options) | 114/140 | 81.4% |
+| **All** | **468/500** | **93.6%** (95% interval about 91% to 95%) |
+
+Average: 5.5 model requests and 99 seconds per question, including waits for rate limits.
+
+On practice questions, main scored 8/14 (57%) and this version 81/88 (92%), with fixes landing during that practice run. Main was not run on the 500, so there is no before/after number for the full set.
+
+How to read the score:
+- The first 52 questions were run once with an earlier version (46/52). That trial exposed the weak memory and order lookups, which were then fixed using separate practice questions, and the test restarted from question 1. Without those 52 the score is 419/448 (93.5%).
+- The app code did not change during the final run. The grader did once: it rejected the correct mixed number `1 4/5`. All saved answers were re-graded and only that result changed.
+- At least three misses are errors in the public answer keys (`bbh-date_understanding-23`, `bbh-geometric_shapes-59`, `bbh-geometric_shapes-72`). Two more questions are faulty: `mmlupro-574` works out to $21.11, which is not an option, and `mmlupro-10817` lists the same correct answer twice (G and H). All five still count as wrong here.
+- The weakest subjects are law, history and "other" in MMLU-Pro (6/10 each, so small samples). These need recalled knowledge, where running code does not help.
