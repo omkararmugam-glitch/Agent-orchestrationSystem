@@ -17,6 +17,7 @@ AGENTS = {
     "supervisor": ("🧭", "Supervisor", "#7C6CFF"),
     "researcher": ("🔎", "Researcher", "#22C55E"),
     "analyst":    ("📊", "Analyst",    "#F59E0B"),
+    "operations": ("🛒", "Operations", "#E879F9"),
     "writer":     ("✍️", "Writer",     "#EC4899"),
     "human":      ("🙋", "Human",      "#F97316"),
     "critic":     ("⚖️", "Critic",     "#14B8A6"),
@@ -25,6 +26,7 @@ AGENTS = {
     "judge":      ("🧑‍⚖️", "Judge",      "#FBBF24"),
     "finish":     ("🏁", "Finish",     "#10B981"),
     "escalation": ("🚨", "Escalation", "#F97316"),
+    "recovery":   ("♻️", "Recovery",   "#94A3B8"),
     "error":      ("❌", "Error",      "#EF4444"),
 }
 STATUS = {  # label, icon, streamlit badge color
@@ -229,13 +231,13 @@ def parse_events(events: list[dict]) -> Trace:
 
 
 # ------------------------------------------------------------------ flow graph
-FLOW_NODES = ["recall", "planner", "supervisor", "researcher", "analyst", "writer", "human", "critic", "finish"]
+FLOW_NODES = ["recall", "planner", "supervisor", "researcher", "analyst", "operations", "writer", "human", "critic", "finish"]
 SOLVE_NODES = ["recall", "solver", "verifier", "judge", "finish"]
 SOLVE_EDGES = [("recall", "solver"), ("solver", "verifier"), ("verifier", "finish"), ("verifier", "judge"), ("judge", "finish")]
 STATIC_EDGES = [("recall", "planner"), ("planner", "supervisor"), ("supervisor", "researcher"),
-                ("supervisor", "analyst"), ("supervisor", "writer"), ("supervisor", "human"),
+                ("supervisor", "analyst"), ("supervisor", "operations"), ("supervisor", "writer"), ("supervisor", "human"),
                 ("supervisor", "critic"), ("critic", "finish"), ("critic", "supervisor"),
-                ("researcher", "supervisor"), ("analyst", "supervisor"), ("writer", "supervisor"),
+                ("researcher", "supervisor"), ("analyst", "supervisor"), ("operations", "supervisor"), ("writer", "supervisor"),
                 ("human", "supervisor"), ("supervisor", "finish")]
 
 

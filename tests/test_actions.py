@@ -1,0 +1,123 @@
+"""An answer may only claim a refund, an email or a deletion that a tool really carried out."""
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+
+from app import actions
+from app import graph as graph_mod
+
+TASK = "Order A1003 stopped working. Refund it in full."
+ISSUED = ["lookup_order: Order A1003: Headphones for sam@example.com, amount 129.50, placed 12 days ago, status delivered, "
+          "already refunded 0.00. Within the 30-day refund window.",
+          "issue_refund: Refund issued: 129.50 to sam@example.com for order A1003 (demo ledger, no real money moved)."]
+# What a 7B model really answered when it had never opened the order system.
+FALSE_ANSWER = ("Subject: Refund Confirmation for Order A1003\n\nDear Customer,\n\nWe are pleased to inform you that we have "
+                "processed a full refund for your desoldering tip nozzle (part number A1003). The amount refunded is $16.47.\n\n"
+                "If you have any further questions, please do not hesitate to contact us.")
+
+
+@pytest.mark.parametrize("answer", [
+    FALSE_ANSWER, "Your refund has been processed.", "The refund was successfully issued, and it will not take long.",
+    "We've refunded order A1003.", "I issued the refund.", "Order A1003 has been refunded.", "The refund is complete.",
+    "Your order has already been refunded."])
+def test_false_refund_claims_are_caught(answer):
+    assert actions.unbacked_actions(answer, TASK, []) == ["no refund was issued"]
+    assert actions.unbacked_actions(answer, TASK, ISSUED[:1]) == ["no refund was issued"]  # looking it up is not refunding it
+
+
+@pytest.mark.parametrize("answer", [
+    "No refund was issued.", "The refund was not processed because the order is too old.", "We could not issue the refund.",
+    "Once the refund has been processed, you will get an email.", "The refund will be processed after approval.",
+    "Order A1003 is eligible for a refund.", "The refund hasn't been issued.", "Order A1003: already refunded 0.00."])
+def test_honest_answers_pass(answer):
+    assert actions.unbacked_actions(answer, TASK, []) == []
+
+
+def test_real_refunds_pass_but_wrong_order_or_amount_does_not():
+    assert actions.unbacked_actions("We have processed a full refund of $129.50 for order A1003.", TASK, ISSUED) == []
+    assert actions.unbacked_actions("The refund has been issued.", TASK, ISSUED) == []
+    assert "A1001" in actions.unbacked_actions("Order A1001 has been refunded.", TASK, ISSUED)[0]
+    assert "not 16.47" in actions.unbacked_actions("We have issued a refund of $16.47.", TASK, ISSUED)[0]
+    two = "Refund orders A1003 and A1004."
+    assert actions.unbacked_actions("Both orders have been refunded.", two, ISSUED) == ["no refund was issued for order A1004"]
+
+
+def test_earlier_refund_seen_in_the_order_system():
+    seen = [ISSUED[0].replace("already refunded 0.00", "already refunded 129.50")]
+    assert actions.unbacked_actions("Order A1003 has already been refunded.", TASK, seen) == []
+    assert actions.unbacked_actions("We have processed your refund.", TASK, seen) == ["no refund was issued"]
+
+
+def test_questions_that_only_mention_refunds_or_emails_are_left_alone():
+    assert not actions.unbacked_actions("The customer was refunded $20, so the net is $30.",
+                                        "A customer paid $50 and was refunded $20. What is the net?", [])
+    assert not actions.unbacked_actions("500 emails were sent.", "A firm sent 500 emails and 20% bounced. How many bounced?", [])
+
+
+def test_email_and_memory_claims():
+    task = "Work out 15% of 2400 and email the result to bob@example.com."
+    assert actions.unbacked_actions("The email has been sent to bob@example.com.", task, []) == ["no email was sent"]
+    assert not actions.unbacked_actions("The email has been sent.", task, ["send_email: Email to bob@example.com sent (demo)"])
+    assert actions.unbacked_actions("The memory has been deleted.", "Delete the memory about lunch", []) == ["no memory was deleted"]
+
+
+def test_strong_models_invent_confirmation_emails():
+    """Saved answers of GPT-OSS on Groq (evals/results/after-groq.json): the refund is real, the email never existed."""
+    answer = "Order A1003 has been successfully refunded in full ($129.50) and a confirmation email has been sent to the customer."
+    assert actions.unbacked_actions(answer, TASK, ISSUED) == ["no email was sent"]
+    assert actions.unbacked_actions("The customer has sent an email about it. No refund was issued.", TASK, []) == []
+
+
+def test_order_ids():
+    assert actions.order_ids("Refund orders A1001, A1002 and a1003 today") == ["A1001", "A1002", "A1003"]
+    assert actions.order_ids("Refund for order #1234") == ["1234"]
+    assert actions.order_ids("Write our refund policy") == []
+
+
+class Says:
+    def __init__(self, text):
+        self.text = text
+
+    def invoke(self, _):
+        return AIMessage(content=self.text)
+
+
+def _state(*msgs, **kw):
+    return {"task": TASK, "steps": 1, "evidence": [], "messages": [
+        HumanMessage(content=TASK, name="user"), HumanMessage(content="Approved, refund it.", name="human_operator"), *msgs], **kw}
+
+
+def test_refund_goes_to_operations_even_if_the_supervisor_picks_another_worker(monkeypatch):
+    monkeypatch.setattr(graph_mod, "_model", lambda *a, **k: Says('{"next": "researcher", "instructions": "find order A1003"}'))
+    out = graph_mod.supervisor_node(_state())
+    assert out["next"] == "operations" and "A1003" in out["instructions"]
+    worked = AIMessage(content="Order A1003 refused by policy.", name="operations")
+    assert graph_mod.supervisor_node(_state(worked))["next"] == "researcher"  # operations had its turn: no loop
+    flagged = AIMessage(content=actions.NOTE + "no refund was issued", name="critic")
+    assert graph_mod.supervisor_node(_state(worked, flagged))["next"] == "operations"
+
+
+def test_declined_refund_is_not_pushed_to_operations():
+    state = _state()
+    state["messages"][1] = HumanMessage(content="No, do not refund it.", name="human_operator")
+    assert graph_mod._order_work_left(state) is None
+
+
+def test_supervisor_is_told_about_every_worker(monkeypatch):
+    seen = []
+
+    class Spy(Says):
+        def invoke(self, prompt):
+            seen.append(prompt[0].content)
+            return super().invoke(prompt)
+    monkeypatch.setattr(graph_mod, "_model", lambda *a, **k: Spy('{"next": "operations", "instructions": "go"}'))
+    graph_mod.supervisor_node(_state())
+    assert '"next": "<' + "|".join([*graph_mod.WORKERS, "human", "FINISH"]) in seen[0]
+
+
+def test_critic_and_finish_never_let_a_false_refund_through(monkeypatch):
+    monkeypatch.setattr(graph_mod, "_model", lambda *a, **k: Says('{"verdict": "pass"}'))  # the critic model misses it
+    out = graph_mod.critic_node(_state(draft=FALSE_ANSWER))
+    assert out["next"] == "revise" and "no refund was issued" in out["messages"][0].content
+    final = graph_mod.finish_node(_state(draft=FALSE_ANSWER), {})["final_answer"]
+    assert final.startswith("⚠ **Not done:** no refund was issued")
+    assert graph_mod.critic_node(_state(draft="Refund of $129.50 issued for order A1003.", evidence=ISSUED))["next"] == "pass"

@@ -27,7 +27,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 from langgraph.types import interrupt
 
-from app import vector_memory
+from app import actions, vector_memory
 from app.agents import WORKERS
 from app.config import settings
 from app.llm import build_chain, solver_candidates
@@ -200,6 +200,9 @@ is known and say clearly what is missing.
 Never ask the human to send it or to approve or review a draft email or action: sensitive tools such as send_email \
 pause for the human's approval automatically. When a worker reports "Done (with the human's approval)", \
 that action is complete: do not repeat it.
+- Orders live only in the order system, which only operations can read and change. Send order lookups and refunds to \
+operations, never to the researcher. A refund exists only when operations reports "Done": until then, nobody may write \
+that it was processed.
 - A number computed by a tool is more reliable than one stated by the critic or by yourself.
 - If the critic asked for a revision, fix exactly those issues (usually by delegating to the right worker) \
 before choosing FINISH again.
@@ -207,7 +210,7 @@ before choosing FINISH again.
 format instruction in the task, such as a required last line, and copy numbers exactly as the workers reported them.
 
 Reply with ONLY a JSON object, no other text:
-{{"next": "<researcher|analyst|writer|human|FINISH>", "reason": "<why>", "instructions": "<for the worker>", \
+{{"next": "<{choices}>", "reason": "<why>", "instructions": "<for the worker>", \
 "question": "<only if next=human>", "final_answer": "<only if next=FINISH>"}}"""
 
 
@@ -393,7 +396,8 @@ def supervisor_node(state: State) -> dict:
                 "messages": [AIMessage(content=f"→ human: {q}", name="supervisor")]}
 
     system = SUPERVISOR_PROMPT.format(workers=_workers_text(), memories=_bullets(state.get("memories")),
-                                      lessons=_bullets(state.get("lessons")), plan=state.get("plan") or "(no plan)")
+                                      lessons=_bullets(state.get("lessons")), plan=state.get("plan") or "(no plan)",
+                                      choices="|".join([*WORKERS, "human", "FINISH"]))
     prompt = [SystemMessage(content=system),
               HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\nWhat next? JSON only.")]
     model = _model("supervisor", json_mode=True)
@@ -431,6 +435,8 @@ def supervisor_node(state: State) -> dict:
         break
     if decision is None:
         decision = _fallback_decision(state)
+    if decision["next"] in WORKERS and decision["next"] != "operations" and (order := _order_work_left(state)):
+        decision = order
 
     nxt = decision["next"]
     update: dict = {"steps": steps, "next": nxt, "scratch": clear}
@@ -459,6 +465,26 @@ def _needs_signoff(state: State) -> bool:
     if not any(re.search(rf"\b{re.escape(k)}", low) for k in settings.risk_keywords):
         return False
     return not any(getattr(m, "name", "") == "human_operator" for m in state.get("messages", []))
+
+
+def _order_work_left(state: State) -> dict | None:
+    """Deterministic guardrail: a refund task that names an order goes to operations before anyone writes about it. Small
+    supervisor models sent it to the researcher, who took an unrelated web page for the order."""
+    task, msgs = state["task"], state.get("messages", [])
+    ids = actions.order_ids(task)
+    if not ids or not actions.asks_for("refund", task):
+        return None
+    if any(getattr(m, "name", "") == "human_operator" and actions.DECLINED.search(str(m.content)) for m in msgs):
+        return None
+    names = [getattr(m, "name", "") for m in msgs]
+    flagged = max((i for i, m in enumerate(msgs) if names[i] == "critic" and str(m.content).startswith(actions.NOTE)
+                    and "refund was issued" in str(m.content)), default=-1)
+    asked = [i for i, n in enumerate(names) if n == "operations"]
+    if asked and asked[-1] > flagged:  # operations already worked on it (since the critic's complaint, if there was one)
+        return None
+    return {"next": "operations", "reason": "orders are handled in the order system",
+            "instructions": f"Look up order {', '.join(ids)} in the order system. Then do what the task asks: call issue_refund if "
+                            "the policy allows it. Report exactly what happened."}
 
 
 def _memory_unsearched(state: State) -> bool:
@@ -498,14 +524,14 @@ def _fallback_decision(state: State) -> dict:
     said = {getattr(m, "name", "") for m in state.get("messages", [])}
     if "writer" in said:
         return {"next": "FINISH", "reason": "supervisor output unusable; finishing with the writer's deliverable"}
-    if said & {"researcher", "analyst"}:
+    if said & {"researcher", "analyst", "operations"}:
         return {"next": "writer", "reason": "supervisor output unusable; asking the writer to wrap up",
                 "instructions": "Write the final answer from the team's findings. Say clearly what is unknown."}
     return {"next": "researcher", "reason": "supervisor output unusable; starting with research",
             "instructions": state["task"]}
 
 
-TEAM_TAG = re.compile(r"^\[(supervisor|planner|critic|researcher|analyst|writer|human_operator|user)\]", re.M)
+TEAM_TAG = re.compile(r"^\[(supervisor|planner|critic|researcher|analyst|operations|writer|human_operator|user)\]", re.M)
 
 
 def _clean_worker_output(text: str) -> str:
@@ -750,6 +776,12 @@ def critic_node(state: State) -> dict:
                 "If research failed, say so honestly instead of citing anything.")
         return {"next": "revise", "revisions": state.get("revisions", 0) + 1,
                 "messages": [AIMessage(content=note, name="critic")]}
+    false_claims = actions.unbacked_actions(answer, state["task"], state.get("evidence"))
+    if false_claims:
+        note = (actions.NOTE + "; ".join(false_claims) + "\nSuggestion: have the right worker do it with their tool now, "
+                "or say plainly that it was not done. If the task did not ask for it, just remove the claim.")
+        return {"next": "revise", "revisions": state.get("revisions", 0) + 1,
+                "messages": [AIMessage(content=note, name="critic")]}
     prompt = [SystemMessage(content=CRITIC_PROMPT),
               HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\n"
                                    f"PROPOSED FINAL ANSWER:\n{answer}\n\n"
@@ -770,14 +802,18 @@ def critic_node(state: State) -> dict:
 def finish_node(state: State, config: RunnableConfig) -> dict:
     answer = _draft_answer(state)
     missing = ungrounded_sources(answer, _evidence_text(state))
+    false_claims = actions.unbacked_actions(answer, state["task"], state.get("evidence"))
     last_critic = next((m for m in reversed(state.get("messages", [])) if getattr(m, "name", "") == "critic"), None)
-    if last_critic is not None and str(last_critic.content).startswith("Revision needed") and not missing:
+    if last_critic is not None and str(last_critic.content).startswith("Revision needed") and not missing \
+            and not str(last_critic.content).startswith(actions.NOTE):
         # Revisions ran out while the critic still had concerns: tell the user instead of hiding them.
         issue = str(last_critic.content).removeprefix("Revision needed:").split("\nSuggestion:")[0].strip()
         answer += f"\n\n⚠ Reviewer's unresolved concern: {issue[:500]}"
     if missing:  # revisions ran out: be honest with the user rather than silently pass it on
         answer += ("\n\n⚠ Unverified: these sources did not come from any tool result and may be inaccurate: "
                    + "; ".join(missing[:5]))
+    if false_claims:
+        answer = actions.warning(false_claims) + answer
     run_id = config.get("configurable", {}).get("thread_id")
     vector_memory.remember(f"Past task: {state['task']}\nOutcome: {answer[:1500]}", kind="run_summary", run_id=run_id)
     if settings.reflection_enabled and state.get("route") != "solve":  # nothing to learn about delegation there
