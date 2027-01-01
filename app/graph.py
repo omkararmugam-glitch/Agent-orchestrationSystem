@@ -31,8 +31,8 @@ from app import vector_memory
 from app.agents import WORKERS
 from app.config import settings
 from app.llm import build_chain, solver_candidates
-from app.solver import (HANDOFF_RULE, JUDGE_PROMPT, NEEDS_TEAM, SOLVER_PROMPT, disagreement, final_line, same_answer, solve,
-                        with_final_line)
+from app.solver import (HANDOFF_RULE, JUDGE_RULE, NEEDS_TEAM, SOLVER_PROMPT, disagreement, final_line, same_answer, solve,
+                        was_computed, with_final_line)
 
 MAX_TOOL_ROUNDS = 4  # each round is one request against a free quota
 
@@ -323,6 +323,10 @@ def _solver_model(role: str, tools: list, avoid: list[str]):
     return build_chain(role, lambda m: _prepare(m, tools), cands=solver_candidates(avoid))
 
 
+def _strong_solver_model(role: str, tools: list, avoid: list[str]):
+    return build_chain(role, lambda m: _prepare(m, tools), cands=solver_candidates(avoid, strong=True))
+
+
 def _with_context(state: State) -> str:
     known = state.get("memories") or []
     return state["task"] + (f"\n\n(Background from earlier runs, often irrelevant:\n{_bullets(known)[:1500]})" if known else "")
@@ -350,8 +354,10 @@ def solver_node(state: State) -> dict:
 def verifier_node(state: State) -> dict:
     """Answers the task again from scratch on another model, without seeing the first solution."""
     first = state.get("solution", "")
+    computed = was_computed(state.get("evidence"))
     try:
-        text, used, log, ev = solve("verifier", SOLVER_PROMPT, _with_context(state), _solver_model, state.get("solved_by"))
+        text, used, log, ev = solve("verifier", SOLVER_PROMPT, _with_context(state), _solver_model if computed else _strong_solver_model,
+                                    state.get("solved_by"), use_tools=computed)
     except Exception as e:  # noqa: BLE001  (the first answer still stands if every other model is out of quota)
         if not final_line(first):
             raise
@@ -366,8 +372,8 @@ def verifier_node(state: State) -> dict:
 def judge_node(state: State) -> dict:
     first, second = state.get("solution", ""), state.get("draft", "")
     try:
-        text, used, log, ev = solve("judge", JUDGE_PROMPT, disagreement(_with_context(state), first, second), _solver_model,
-                                    state.get("solved_by"))
+        text, used, log, ev = solve("judge", SOLVER_PROMPT + JUDGE_RULE, disagreement(_with_context(state), first, second),
+                                    _strong_solver_model, state.get("solved_by"), use_tools=was_computed(state.get("evidence")))
     except Exception as e:  # noqa: BLE001
         text, log, ev = "", [f"Judge unavailable: {e}"[:300]], []
     answer = text if final_line(text) else first if final_line(first) else second

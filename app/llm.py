@@ -81,7 +81,7 @@ def _build(provider: str, role: str, model: str | None = None) -> BaseChatModel:
         # Think properly before answering. Without this, Gemini Flash-Lite barely reasons on hard questions.
         if provider == "gemini" or "gpt-oss" in model:
             extra["reasoning_effort"] = settings.solver_reasoning_effort
-        return ChatOpenAI(model=model, api_key=key, base_url=base_url(), temperature=0, max_retries=0, timeout=90, **extra)
+        return ChatOpenAI(model=model, api_key=key, base_url=base_url(), temperature=0, max_retries=0, timeout=150, **extra)
     return ChatOpenAI(model=model, api_key=key, base_url=base_url(), temperature=0, max_retries=1, timeout=60)
 
 
@@ -179,14 +179,18 @@ def candidates(role: str) -> list[tuple[str, str]]:
     return list(dict.fromkeys(core + extras))
 
 
-def solver_candidates(avoid: list[str] | None = None) -> list[tuple[str, str]]:
-    """Models for the solver route, strongest first. `avoid` holds model ids that already answered this question:
+def solver_candidates(avoid: list[str] | None = None, strong: bool = False) -> list[tuple[str, str]]:
+    """Models for the solver route. `strong` puts the scarce strongest models first; otherwise they are the last resort, so
+    they are not used up on questions that a program already checks. `avoid` holds model ids that already answered this question:
     they move to the back, so the second opinion comes from a different model whenever one is free."""
     pool = candidates("supervisor")
     if _provider_for("supervisor").lower().strip() in OPENAI_COMPATIBLE:
-        listed = [tuple(x.split(":", 1)) for x in settings.solver_models if ":" in x]
+        everyday, best = ([tuple(x.split(":", 1)) for x in names if ":" in x]
+                          for names in (settings.solver_models, settings.strong_solver_models))
         # OpenRouter ids end in ":free", which split(":", 1) keeps with the model. _build still refuses paid ones.
-        pool = list(dict.fromkeys([(p, m) for p, m in listed if _has_key(p)] + pool))
+        rest = [c for c in pool if c not in best]
+        order = best + everyday + rest if strong else everyday + rest + best
+        pool = list(dict.fromkeys(c for c in order if _has_key(c[0])))
     family = {a.split("/")[-1] for a in avoid or []}
     return [c for c in pool if c[1].split("/")[-1] not in family] + [c for c in pool if c[1].split("/")[-1] in family]
 

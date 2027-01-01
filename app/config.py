@@ -97,11 +97,16 @@ class Settings:
     routing_enabled: bool = field(default_factory=lambda: _env("ROUTING_ENABLED", "true").lower() == "true")
     # Self-contained questions go to two independent solvers (plus a judge if they disagree) instead of the full team.
     solver_enabled: bool = field(default_factory=lambda: _env("SOLVER_ENABLED", "true").lower() == "true")
-    # Free models for the solvers, strongest first ("provider:model"). Models without a key are skipped, and the rest of the
+    # Everyday models for the solvers, best first ("provider:model"). Models without a key are skipped, and the rest of the
     # pool follows as a fallback.
     solver_models: list[str] = field(default_factory=lambda: _list(
-        "SOLVER_MODELS", "groq:openai/gpt-oss-120b,cerebras:gpt-oss-120b,gemini:gemini-3.5-flash,"
-                         "gemini:gemini-3.8-flash,gemini:gemini-3.7-flash,gemini:gemini-3.6-flash,gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite,groq:openai/gpt-oss-20b"))
+        "SOLVER_MODELS", "groq:openai/gpt-oss-120b,cerebras:gpt-oss-120b,gemini:gemini-3.5-flash-lite,"
+                         "gemini:gemini-3.1-flash-lite,groq:openai/gpt-oss-20b,gemini:gemma-4-31b-it"))
+    # The strongest free models allow only ~20 requests a day each. They are kept for answers that no program could check
+    # (exam knowledge, interpretation) and for settling disagreements.
+    strong_solver_models: list[str] = field(default_factory=lambda: _list(
+        "STRONG_SOLVER_MODELS", "gemini:gemini-4-helium,gemini:gemini-helium,gemini:gemini-4-hydrogen,gemini:gemini-3.8-flash,"
+                                "gemini:gemini-3.7-flash,gemini:gemini-3.6-flash,gemini:gemini-3.5-flash,gemini:gemini-3-flash-preview"))
     solver_reasoning_effort: str = field(default_factory=lambda: _env("SOLVER_REASONING_EFFORT", "high"))
     json_mode: bool = field(default_factory=lambda: _env("JSON_MODE", "true").lower() == "true")
     transcript_char_budget: int = field(default_factory=lambda: int(_env("TRANSCRIPT_CHAR_BUDGET", "8000")))

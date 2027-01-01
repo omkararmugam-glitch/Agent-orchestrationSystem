@@ -8,8 +8,8 @@ from langchain_core.runnables import RunnableLambda
 from app import graph as g
 from app import llm
 from app.db import init_db
-from app.sandbox import run_code
-from app.solver import final_line, same_answer
+from app.sandbox import ONLY_COMMENTS, run_code
+from app.solver import JUDGE_RULE, SOLVER_PROMPT, final_line, same_answer, was_computed, without_tools
 
 init_db()
 
@@ -35,6 +35,8 @@ class Script:
 def run(monkeypatch, task="What is 2+3?", **replies):
     script = Script(**replies)
     monkeypatch.setattr(g, "_solver_model", script)
+    script.strong_roles = []
+    monkeypatch.setattr(g, "_strong_solver_model", lambda role, *a: script.strong_roles.append(role) or script(role, *a))
     out = g.build_graph().invoke({"task": task}, {"configurable": {"thread_id": "t"}})
     return out, script
 
@@ -58,6 +60,24 @@ def test_solver_runs_python_and_stops_after_two_successful_programs(monkeypatch)
     out, script = run(monkeypatch, solver=[call(1), call(2), "Final answer: 5"], verifier=["Final answer: 5"])
     assert script.calls[2][1] is False  # no tools offered any more: it has to answer
     assert any("run_python → 3" in str(m.content) for m in out["messages"])
+    assert script.strong_roles == []  # a program checked it, so the scarce strong models are not spent
+    assert script.calls[3][1] is True  # and the verifier can compute too
+
+
+def test_answers_no_program_checked_get_the_strong_models(monkeypatch):
+    _, script = run(monkeypatch, solver=["Final answer: A"], verifier=["Final answer: B"], judge=["Final answer: B"])
+    assert script.strong_roles == ["verifier", "judge"]
+    assert [c[1] for c in script.calls] == [True, False, False]  # one request each: no tools offered
+
+
+def test_prompt_without_tools_does_not_mention_them():
+    text = without_tools(SOLVER_PROMPT + JUDGE_RULE)
+    assert "run_python" not in text and "multiple choice" in text and "Two solvers disagreed" in text
+
+
+def test_failed_programs_do_not_count_as_computed():
+    assert was_computed(["run_python: 3"])
+    assert not was_computed(["run_python: Error: x", f"run_python: {ONLY_COMMENTS}", "web_search: 3"]) and not was_computed(None)
 
 
 def test_solver_hands_over_to_the_team(monkeypatch):
@@ -78,7 +98,7 @@ def test_action_tasks_skip_the_solver():
 
 
 @pytest.mark.parametrize("a,b,same", [
-    ("(B)", "B", True), ("B) 12 m", "b", True), ("1,000", "1000", True), ("\\frac{1}{2}", "$\\dfrac{1}{2}$", True),
+    ("(B)", "B", True), ("<C>", "C", True), ("<", "<", True), ("B) 12 m", "b", True), ("1,000", "1000", True), ("\\frac{1}{2}", "$\\dfrac{1}{2}$", True),
     ("12", "13", False), ("A", "B", False), ("", "", False), ("√3", "\\sqrt{3}", True)])
 def test_same_answer(a, b, same):
     assert same_answer(f"Final answer: {a}", f"**Final answer:** {b}") is same
@@ -100,6 +120,9 @@ def test_second_opinion_prefers_another_model(monkeypatch):
     monkeypatch.setattr(llm.settings, "gemini_api_key", "k")
     assert llm.solver_candidates()[0] == ("groq", "openai/gpt-oss-120b")
     second = llm.solver_candidates(["openai/gpt-oss-120b"])
+    best = llm.solver_candidates(strong=True)
+    assert best[0] == ("gemini", "gemini-4-helium") and llm.solver_candidates()[-1][1] == "gemini-3-flash-preview"
+    assert set(best) == set(llm.solver_candidates())
     assert second[0][0] == "gemini" and second[-1] == ("groq", "openai/gpt-oss-120b")
 
 

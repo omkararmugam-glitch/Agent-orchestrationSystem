@@ -10,6 +10,8 @@ question that needs no outside action, this route is both cheaper and more accur
   * solver and verifier answer independently, on DIFFERENT free models where possible, so they rarely share a mistake
     (self-consistency, Wang et al. 2022; multi-agent debate, Du et al. 2023);
   * each can run Python (program-aided reasoning, Gao et al. 2022);
+  * the second answer normally comes from an everyday model. When no program could check the first one (exam knowledge,
+    interpretation), it comes from the strongest free models instead: small models tend to share the same misconceptions;
   * only a disagreement costs a third opinion, from a judge that sees both solutions.
 """
 from __future__ import annotations
@@ -17,6 +19,8 @@ from __future__ import annotations
 import re
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+
+from app.sandbox import ONLY_COMMENTS
 
 MAX_ROUNDS = 3
 
@@ -43,12 +47,22 @@ mistake or the intended reading of the question. Always choose one option.
 Finish with a short explanation. Then end with one line: "Final answer: <answer>", in the format the task asks for, \
 with nothing after it."""
 
-JUDGE_PROMPT = SOLVER_PROMPT + """
+JUDGE_RULE = """
 
 Two solvers disagreed on this task. Their solutions are given below the task. At least one is wrong, and both may be. First \
-work out the answer yourself. Then find the exact step where the solutions differ and check it (use run_python if it can be \
-computed). Do not prefer a solution because it is longer or sounds more confident. In your reply, explain the answer to the \
+work out the answer yourself. Then find the exact step where the solutions differ and check it. Do not prefer a solution because it is longer or sounds more confident. In your reply, explain the answer to the \
 user directly and do not mention the solvers."""
+
+def without_tools(prompt: str) -> str:
+    """The prompt for a call that offers no tools. Models return an empty reply when told to use a tool they don't have."""
+    start, end = prompt.index("- Use the run_python tool"), prompt.index("- For multiple choice")
+    return prompt[:start] + "- You have no tools here: reason from the principles of the subject.\n" + prompt[end:]
+
+
+def was_computed(evidence: list[str] | None) -> bool:
+    """True when a program ran successfully for this task, so its answer doesn't rest on the model's memory alone."""
+    return any(e.startswith("run_python: ") and not e.startswith("run_python: Error") and ONLY_COMMENTS not in e for e in evidence or [])
+
 
 FINAL = re.compile(r"(?im)^[\s*_>#`]*final answer\s*[*_]*\s*:\s*[*_]*\s*(.+?)\s*$")
 
@@ -74,7 +88,7 @@ def normalise(ans: str) -> str:
     s = re.sub(r"\\(?:d|t)frac", r"\\frac", s)
     s = re.sub(r"\\frac\{(-?\d+)\}\{(\d+)\}", r"\1/\2", s)
     s = re.sub(r"\\(?:left|right|text|mathrm|,|!|;)", "", s)
-    if m := re.match(r"\(?([a-j])\)?(?:[.):\s]|$)", s):
+    if m := re.match(r"<?\(?([a-j])\)?>?(?:[.):\s]|$)", s):
         return m.group(1)
     s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", s)
     s = re.sub(r"√\(?(\w+)\)?", r"sqrt\1", s)
@@ -93,14 +107,14 @@ def same_answer(a: str, b: str) -> bool:
         return False
 
 
-def solve(role: str, prompt: str, task: str, make_model, avoid: list[str] | None = None) -> tuple[str, str, list[str], list[str]]:
+def solve(role: str, prompt: str, task: str, make_model, avoid: list[str] | None = None,
+          use_tools: bool = True) -> tuple[str, str, list[str], list[str]]:
     """(answer text, model that wrote it, tool-call log lines, evidence). `make_model(role, tools, avoid)` returns a runnable."""
     from app.graph import text_of
-    from app.sandbox import ONLY_COMMENTS
     from app.llm import tool_turns_as_text
     from app.tools import run_python
 
-    system, history, log, evidence = SystemMessage(content=prompt), [HumanMessage(content=task)], [], []
+    system, history, log, evidence = SystemMessage(content=prompt if use_tools else without_tools(prompt)), [HumanMessage(content=task)], [], []
     text = used = ""
     successes, settled = 0, False
     for i in range(MAX_ROUNDS + 1):
@@ -110,7 +124,7 @@ def solve(role: str, prompt: str, task: str, make_model, avoid: list[str] | None
             messages = tool_turns_as_text(messages)  # providers reject tool calls in the history when no tools are offered
             messages.append(HumanMessage(content="No more tool calls. Give your best answer now, ending with the line "
                                                  "'Final answer: <answer>'."))
-        reply = make_model(role, [] if last else [run_python], avoid or []).invoke(messages)
+        reply = make_model(role, [run_python] if use_tools and not last else [], avoid or []).invoke(messages)
         used = str((getattr(reply, "response_metadata", None) or {}).get("model_name") or used)
         calls = getattr(reply, "tool_calls", None) or []
         if calls and not last:

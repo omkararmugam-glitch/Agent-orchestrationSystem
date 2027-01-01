@@ -103,6 +103,21 @@ def answer_one(job: tuple[dict, dict]) -> dict:
     return row
 
 
+def strong_models_left(quota_db: str) -> bool:
+    """False once every strong solver model has used up its daily quota (per-minute limits don't count)."""
+    from app.config import settings
+    from app.llm import label
+
+    names = {label(*x.split(":", 1)) for x in settings.strong_solver_models}
+    try:
+        with sqlite3.connect(quota_db, timeout=30) as con:
+            blocked = {m for (m,) in con.execute("select model from blocked where until > datetime('now', '+10 minutes')")}
+        con.close()
+    except sqlite3.Error:
+        return True
+    return bool(names - blocked)
+
+
 def load(path: Path) -> list[dict]:
     return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
@@ -134,6 +149,8 @@ def main(argv=None) -> int:
     p.add_argument("--limit", type=int, default=0, help="only the first N questions (the order is already random)")
     p.add_argument("--ids", default="", help="comma-separated question ids")
     p.add_argument("--minutes", type=float, default=0, help="stop starting new questions after this long")
+    p.add_argument("--keep-strong", action="store_true",
+                   help="stop starting questions once the strong models' daily quota is gone, so every question gets the full setup")
     p.add_argument("--report-only", action="store_true")
     a = p.parse_args(argv)
     questions = load(HERE / f"{a.set}.jsonl")
@@ -151,7 +168,8 @@ def main(argv=None) -> int:
         with mp.get_context("spawn").Pool(a.workers, maxtasksperchild=20) as pool, out.open("a") as f:
             def jobs():
                 for x in todo:
-                    if not (a.minutes and time.time() - t0 > a.minutes * 60) and pending_streak < 6:
+                    if not (a.minutes and time.time() - t0 > a.minutes * 60) and pending_streak < 6 \
+                            and not (a.keep_strong and not strong_models_left(opt["quota_db"])):
                         yield (x, opt)
 
             it, running = jobs(), []
