@@ -1,19 +1,22 @@
 """FastAPI backend: submit tasks, watch runs, answer escalations, browse memory."""
 from __future__ import annotations
 
+import logging
 import threading
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app import vector_memory
 from app.agents import WORKERS
+from app.auth import owner_only, viewer
 from app.config import settings
 from app.db import Escalation, ModelCall, OutboxEmail, Order, Refund, Run, SessionLocal, init_db
 from app.payments import seed_demo_orders
-from app.worker import resume_agents, run_agents
+from app.worker import recover_agents, resume_agents, run_agents
 
 app = FastAPI(title="Agent Orchestration System", version="1.1")
 init_db()
@@ -25,6 +28,28 @@ def _enqueue(task, *args):
         task.delay(*args)
     else:  # no Redis: run in a background thread so the API returns immediately
         threading.Thread(target=task, args=args, daemon=True).start()
+
+
+def recover_stale_runs() -> list[str]:
+    """Continue the runs that a crash or restart left behind."""
+    from app.runner import stale_runs
+
+    ids = stale_runs()
+    for run_id in ids:
+        _enqueue(recover_agents, run_id)
+    return ids
+
+
+def _watch() -> None:
+    while True:
+        try:
+            recover_stale_runs()
+        except Exception:  # noqa: BLE001  (e.g. the database is restarting: try again in a minute)
+            logging.getLogger(__name__).exception("looking for interrupted runs failed")
+        time.sleep(60)
+
+
+threading.Thread(target=_watch, daemon=True).start()
 
 
 class RunIn(BaseModel):
@@ -147,8 +172,28 @@ def stats():
             "memories": mem_kinds, "memories_total": sum(mem_kinds.values()), "outbox": outbox_n or 0}
 
 
+@app.get("/me")
+def me(owner: bool = Depends(viewer)):
+    """Who is asking: the dashboard uses this to check a password and to hide what a visitor can't do."""
+    return {"owner": owner, "login_enabled": bool(settings.app_password)}
+
+
+def _visitor_limit(owner: bool) -> None:
+    """Visitors share a daily number of runs, so strangers can't use up the free AI quota."""
+    if owner:
+        return
+    since = datetime.now(timezone.utc) - timedelta(days=1)
+    with SessionLocal() as s:
+        n = s.scalar(select(func.count()).select_from(Run).where(Run.created_at >= since))
+    if n >= settings.visitor_runs_per_day:
+        raise HTTPException(429, "The demo has reached its daily number of runs. Please try again tomorrow.")
+
+
 @app.post("/runs")
-def create_run(body: RunIn):
+def create_run(body: RunIn, owner: bool = Depends(viewer)):
+    _visitor_limit(owner)
+    if len(body.task) > 20_000:
+        raise HTTPException(413, "the task is too long (at most 20,000 characters)")
     if not body.task.strip():
         raise HTTPException(400, "task is empty")
     with SessionLocal.begin() as s:
@@ -178,16 +223,16 @@ def get_run(run_id: str):
 
 
 @app.post("/runs/{run_id}/rerun")
-def rerun(run_id: str):
+def rerun(run_id: str, owner: bool = Depends(viewer)):
     with SessionLocal() as s:
         old = s.get(Run, run_id)
         if not old:
             raise HTTPException(404, "run not found")
         task = old.task
-    return create_run(RunIn(task=task))
+    return create_run(RunIn(task=task), owner)
 
 
-@app.delete("/runs/{run_id}")
+@app.delete("/runs/{run_id}", dependencies=[Depends(owner_only)])
 def delete_run(run_id: str):
     with SessionLocal.begin() as s:
         run = s.get(Run, run_id)
@@ -213,7 +258,7 @@ def list_escalations(status: str = "pending"):
         return out
 
 
-@app.post("/escalations/{esc_id}/resolve")
+@app.post("/escalations/{esc_id}/resolve", dependencies=[Depends(owner_only)])
 def resolve_escalation(esc_id: str, body: ResolveIn):
     with SessionLocal.begin() as s:
         esc = s.get(Escalation, esc_id)
@@ -229,7 +274,11 @@ def resolve_escalation(esc_id: str, body: ResolveIn):
             if not (body.answer or "").strip():
                 raise HTTPException(400, "'answer' is required for questions")
             response = {"answer": body.answer.strip()}
-        esc.status, esc.response, esc.resolved_at = "resolved", response, datetime.now(timezone.utc)
+        # One atomic step: of two clicks at the same moment, only the first counts.
+        won = s.execute(update(Escalation).where(Escalation.id == esc_id, Escalation.status == "pending").values(
+            status="resolved", response=response, resolved_at=datetime.now(timezone.utc))).rowcount
+        if not won:
+            raise HTTPException(409, "already resolved")
         esc.run.status = "queued"
         run_id = esc.run_id
     _enqueue(resume_agents, run_id, response)
@@ -241,12 +290,12 @@ def memories(q: str | None = None):
     return vector_memory.recall(q, k=10, max_distance=2.0) if q else vector_memory.list_memories()
 
 
-@app.post("/memories")
+@app.post("/memories", dependencies=[Depends(owner_only)])
 def add_memory(body: MemoryIn):
     return {"id": vector_memory.remember(body.text, kind="manual")}
 
 
-@app.delete("/memories/{mem_id}")
+@app.delete("/memories/{mem_id}", dependencies=[Depends(owner_only)])
 def delete_memory(mem_id: str):
     vector_memory.forget(mem_id)
     return {"ok": True}

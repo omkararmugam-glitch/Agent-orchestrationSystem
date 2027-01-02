@@ -12,13 +12,15 @@ st.set_page_config(page_title="Agent Orchestration", page_icon="🤖", layout="w
 inject_css()
 
 try:
+    me = api.get("/me")
     stats = api.get("/stats")
     online = True
 except Exception as e:  # noqa: BLE001
-    stats, online = {}, False
+    me, stats, online = {}, {}, False
     st.session_state["backend_error"] = f"{type(e).__name__}: {e}"
 pending = stats.get("pending_escalations", 0)
 st.session_state["backend_online"] = online
+st.session_state["owner"] = me.get("owner", False)
 
 pages = {
     "Workspace": [
@@ -52,7 +54,24 @@ with st.sidebar:
         if pool.get("blocked"):
             st.warning(f"{pool['blocked']} of {pool['total']} free models hit their quota and are resting. "
                        "The team uses the others.", icon="⏳")
-        if pending:
+        if me.get("login_enabled") and me.get("owner"):
+            st.markdown("🔓 **Logged in as owner**")
+            if st.button("Log out", icon="🚪"):
+                st.session_state.pop("password", None)
+                st.rerun()
+        elif me.get("login_enabled"):
+            with st.expander("🔒 Owner login"):
+                with st.form("login", border=False):
+                    given = st.text_input("Password", type="password", label_visibility="collapsed", placeholder="Password")
+                    if st.form_submit_button("Log in", use_container_width=True) and given:
+                        if api.log_in(given):
+                            st.rerun()
+                        st.error("Wrong password.")
+            st.caption("You're visiting: look around and start a run. Only the owner can approve or delete.")
+        elif api.mode() == "embedded":
+            st.warning("No password is set, so anyone with this link can approve actions. Add `APP_PASSWORD` in the "
+                       "app's secrets.", icon="🔓")
+        if pending and me.get("owner"):
             st.warning(f"{pending} run{'s' if pending != 1 else ''} waiting for you", icon="🙋")
     else:
         st.markdown(f"🔴 **Backend offline**  \n<span class='muted'>{api.API}</span>", unsafe_allow_html=True)

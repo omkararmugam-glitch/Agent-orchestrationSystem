@@ -41,18 +41,24 @@ def _render(run: dict, key: str) -> None:
     meta.caption(f"Run `{run['id']}` · started {ago(run['created_at'])} · "
                  f"{'running for' if status in ACTIVE else 'took'} {duration(run['created_at'], run['updated_at'])}")
     if a1.button("Rerun", icon="🔁", key=f"{key}-rerun", use_container_width=True, disabled=status in ACTIVE):
-        new = api.post(f"/runs/{run['id']}/rerun")
+        try:
+            new = api.post(f"/runs/{run['id']}/rerun")
+        except api.ApiError as e:
+            st.error(str(e))
+            return
         st.session_state["selected_run"] = new["id"]
         if st.session_state.get("live_run") == run["id"]:
             st.session_state["live_run"] = new["id"]
         st.toast(f"Started run {new['id']}", icon="🚀")
         st.rerun(scope="app")
-    if a2.button("Delete", icon="🗑️", key=f"{key}-del", use_container_width=True, disabled=status in ACTIVE):
+    if a2.button("Delete", icon="🗑️", key=f"{key}-del", use_container_width=True,
+                 disabled=status in ACTIVE or not api.is_owner()):
         _confirm_delete(run["id"])
 
     if status == "waiting_human":
         c1, c2 = st.columns([4, 1], vertical_alignment="center")
-        c1.warning("The team paused and is waiting for you. Answer it in the Human inbox.", icon="🙋")
+        c1.warning("The team paused and is waiting for you. Answer it in the Human inbox." if api.is_owner() else
+                   "The team paused here: the owner has to approve this before it continues.", icon="🙋")
         if c2.button("Open inbox", type="primary", key=f"{key}-inbox", use_container_width=True):
             st.switch_page("views/inbox.py")
     elif status in ACTIVE:
@@ -70,7 +76,7 @@ def _render(run: dict, key: str) -> None:
                    (f"  \n⏳ Quota or errors on {', '.join(f'`{h}`' for h in hit)}; the team switched to the next "
                     "free model." if hit else ""))
     m = st.columns(5)
-    workers_used = sum(1 for d in tr.decisions if d["next"] in ("researcher", "analyst", "writer"))
+    workers_used = sum(1 for d in tr.decisions if d["next"] in ("researcher", "analyst", "operations", "writer"))
     m[0].metric("Steps", len(tr.decisions), help="Supervisor decisions")
     m[1].metric("Delegations", workers_used)
     m[2].metric("Tool calls", tr.tool_calls)

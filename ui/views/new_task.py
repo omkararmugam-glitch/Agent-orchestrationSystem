@@ -37,7 +37,11 @@ with st.form("new-task", border=True):
                 st.info("That task was just started. It's running below.", icon="⏳")
                 st.stop()
             st.session_state["_last_submit"] = (task.strip(), time.time())
-            run = api.post("/runs", {"task": task})
+            try:
+                run = api.post("/runs", {"task": task})
+            except api.ApiError as e:  # e.g. the daily number of visitor runs is used up
+                st.error(str(e))
+                st.stop()
             st.session_state["selected_run"] = st.session_state["live_run"] = run["id"]
             st.toast(f"Run {run['id']} started", icon="🚀")
 

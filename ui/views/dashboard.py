@@ -23,7 +23,11 @@ with left:
         task = st.text_area("What should the team do?", height=90, label_visibility="collapsed",
                             placeholder="e.g. What is 15% of 2400, and explain the steps?")
         if st.form_submit_button("Run agents", type="primary", icon="▶️") and task.strip():
-            run = api.post("/runs", {"task": task})
+            try:
+                run = api.post("/runs", {"task": task})
+            except api.ApiError as e:
+                st.error(str(e))
+                st.stop()
             st.session_state["selected_run"] = st.session_state["live_run"] = run["id"]
             st.switch_page("views/new_task.py")
 
@@ -44,7 +48,7 @@ with left:
 with right:
     st.markdown("#### 🧑‍🤝‍🧑 The team")
     info = api.system_info() or {}
-    for w in ["solver", "planner", "supervisor", "researcher", "analyst", "writer", "critic"]:
+    for w in ["solver", "planner", "supervisor", "researcher", "analyst", "operations", "writer", "critic"]:
         icon, label, color = AGENTS[w]
         spec = next((x for x in info.get("workers", []) if x["name"] == w), None)
         desc = spec["description"] if spec else {
