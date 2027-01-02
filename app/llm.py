@@ -81,7 +81,7 @@ def _build(provider: str, role: str, model: str | None = None) -> BaseChatModel:
         # Think properly before answering. Without this, Gemini Flash-Lite barely reasons on hard questions.
         if provider == "gemini" or "gpt-oss" in model:
             extra["reasoning_effort"] = settings.solver_reasoning_effort
-        return ChatOpenAI(model=model, api_key=key, base_url=base_url(), temperature=0, max_retries=0, timeout=150, **extra)
+        return ChatOpenAI(model=model, api_key=key, base_url=base_url(), temperature=0, max_retries=0, timeout=200, **extra)
     return ChatOpenAI(model=model, api_key=key, base_url=base_url(), temperature=0, max_retries=1, timeout=60)
 
 

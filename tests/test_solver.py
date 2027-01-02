@@ -8,7 +8,7 @@ from langchain_core.runnables import RunnableLambda
 from app import graph as g
 from app import llm
 from app.db import init_db
-from app.sandbox import ONLY_COMMENTS, run_code
+from app.sandbox import NO_OUTPUT, computes, run_code
 from app.solver import JUDGE_RULE, SOLVER_PROMPT, final_line, same_answer, was_computed, without_tools
 
 init_db()
@@ -75,9 +75,17 @@ def test_prompt_without_tools_does_not_mention_them():
     assert "run_python" not in text and "multiple choice" in text and "Two solvers disagreed" in text
 
 
+@pytest.mark.parametrize("code,real", [
+    ("print('Kant: a good will')", False), ("o = {'A': 'x'}\nfor k, v in o.items():\n    print(f'{k}: {v}')", False),
+    ("print('a' + 'b')", False), ("x = (", False), ("```python\nprint(3 * 1.9)\n```", True), ("print(sorted(['b', 'a']))", True),
+    ("from itertools import permutations\nprint(list(permutations('ab')))", True)])
+def test_only_real_computation_counts(code, real):
+    assert computes(code) is real
+
+
 def test_failed_programs_do_not_count_as_computed():
     assert was_computed(["run_python: 3"])
-    assert not was_computed(["run_python: Error: x", f"run_python: {ONLY_COMMENTS}", "web_search: 3"]) and not was_computed(None)
+    assert not was_computed(["run_python: Error: x", f"run_python: {NO_OUTPUT}", "run_python (nothing computed): A", "web_search: 3"]) and not was_computed(None)
 
 
 def test_solver_hands_over_to_the_team(monkeypatch):

@@ -20,7 +20,7 @@ import re
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from app.sandbox import ONLY_COMMENTS
+from app.sandbox import NO_OUTPUT, ONLY_COMMENTS, computes
 
 MAX_ROUNDS = 3
 
@@ -60,8 +60,8 @@ def without_tools(prompt: str) -> str:
 
 
 def was_computed(evidence: list[str] | None) -> bool:
-    """True when a program ran successfully for this task, so its answer doesn't rest on the model's memory alone."""
-    return any(e.startswith("run_python: ") and not e.startswith("run_python: Error") and ONLY_COMMENTS not in e for e in evidence or [])
+    """True when a program really computed something for this task, so its answer doesn't rest on the model's memory alone."""
+    return any(e.startswith("run_python: ") and "Error: " not in e and NO_OUTPUT not in e for e in evidence or [])
 
 
 FINAL = re.compile(r"(?im)^[\s*_>#`]*final answer\s*[*_]*\s*:\s*[*_]*\s*(.+?)\s*$")
@@ -135,8 +135,9 @@ def solve(role: str, prompt: str, task: str, make_model, avoid: list[str] | None
                 else:
                     out = f"Unknown tool {c['name']}. Only run_python exists."
                 log += [f"calls {c['name']}({str(c['args'].get('code', c['args']))[:300]})", f"{c['name']} → {out[:600]}"]
-                evidence.append(f"{c['name']}: {out[:3000]}")
-                if out == ONLY_COMMENTS:
+                real = computes(str(c["args"].get("code", "")))
+                evidence.append(f"{c['name']}{'' if real else ' (nothing computed)'}: {out[:3000]}")
+                if out == ONLY_COMMENTS or not (real or out.startswith("Error")):
                     settled = True
                 elif not out.startswith("Error"):
                     # Some models keep re-checking a finished computation. Two successful programs are enough: the verifier

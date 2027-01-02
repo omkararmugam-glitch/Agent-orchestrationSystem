@@ -25,6 +25,7 @@ BLOCKED_ATTRS = {"sympify", "parse_expr", "lambdify", "preview", "autowrap", "uf
                  "system", "popen", "socket", "ctypes", "getattr"}
 TIMEOUT_SECONDS = 20
 MAX_OUTPUT = 3000
+NO_OUTPUT = "The program ran but printed nothing. Use print() to show the result."
 ONLY_COMMENTS = "There is nothing to run: that was only comments. Reason in your reply and give your final answer now."
 
 _PRELUDE = """import resource as _r
@@ -66,8 +67,33 @@ def _show_last_expression(code: str) -> str:
     return code
 
 
+def _plain(code: str) -> str:
+    return code.strip().removeprefix("```python").removeprefix("```").removesuffix("```").strip()
+
+
+def _is_text(node: ast.AST) -> bool:
+    return isinstance(node, ast.JoinedStr) or (isinstance(node, ast.Constant) and isinstance(node.value, str))
+
+
+def computes(code: str) -> bool:
+    """False for programs that only print remembered facts or the answer options (models like to "check" exam questions that
+    way). Such a program proves nothing, so the answer still needs a second look from a strong model."""
+    try:
+        tree = ast.parse(_plain(code))
+    except SyntaxError:
+        return False
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom, ast.AugAssign, ast.While)):
+            return True
+        if isinstance(n, ast.BinOp) and not (_is_text(n.left) or _is_text(n.right)):
+            return True
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in {"sum", "sorted", "min", "max", "round", "pow", "divmod"}:
+            return True
+    return False
+
+
 def run_code(code: str) -> str:
-    code = code.strip().removeprefix("```python").removeprefix("```").removesuffix("```").strip()
+    code = _plain(code)
     if not any(line.strip() and not line.strip().startswith("#") for line in code.splitlines()):
         return ONLY_COMMENTS
     problem = check(code)
@@ -86,5 +112,5 @@ def run_code(code: str) -> str:
         err = p.stderr.strip().splitlines()
         return (out[-1000:] + "\n" if out else "") + "Error: " + (err[-1] if err else f"exit code {p.returncode}")
     if not out:
-        return "The program ran but printed nothing. Use print() to show the result."
+        return NO_OUTPUT
     return out if len(out) <= MAX_OUTPUT else out[:MAX_OUTPUT] + " …[output cut]"
