@@ -78,10 +78,19 @@ def lookup(order_id: str) -> dict | None:
         return _lookup(s, order_id)
 
 
-def check_refund(order_id: str, amount: float) -> tuple[dict | None, str | None]:
-    """(order, problem). problem is None when the refund is allowed by policy."""
-    o = lookup(order_id)
-    return o, _check(o, order_id, amount)
+def _already_by(s, run_id: str | None, oid: str, amount: float) -> bool:
+    """A run that continues after a crash may repeat its last step: this run already paid exactly this refund."""
+    return bool(run_id) and s.scalar(select(Refund.id).where(
+        Refund.run_id == run_id, Refund.order_id == oid, func.abs(Refund.amount - amount) < 0.005).limit(1)) is not None
+
+
+def check_refund(order_id: str, amount: float, run_id: str | None = None) -> tuple[dict | None, str | None]:
+    """(order, problem). problem is None when the refund is allowed by policy, or when this run already paid it."""
+    with SessionLocal() as s:
+        o = _lookup(s, order_id)
+        if o and _already_by(s, run_id, o["id"], amount):
+            return o, None
+        return o, _check(o, order_id, amount)
 
 
 def refund(order_id: str, amount: float, reason: str, run_id: str | None) -> str:
@@ -91,10 +100,7 @@ def refund(order_id: str, amount: float, reason: str, run_id: str | None) -> str
         # at the same moment then run one after the other, and the second one sees what the first already paid back.
         s.execute(update(Order).where(Order.id == oid).values(status=Order.status))
         o = _lookup(s, oid)
-        # A run that continues after a crash may repeat its last step: that must not pay twice.
-        repeated = o and run_id and s.scalar(select(Refund.id).where(
-            Refund.run_id == run_id, Refund.order_id == oid, func.abs(Refund.amount - amount) < 0.005).limit(1))
-        if not repeated:
+        if not (o and _already_by(s, run_id, oid, amount)):  # a repeated step must not pay twice
             if problem := _check(o, order_id, amount):
                 return problem
             s.add(Refund(run_id=run_id, order_id=oid, amount=round(amount, 2), reason=reason))

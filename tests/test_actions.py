@@ -120,4 +120,71 @@ def test_critic_and_finish_never_let_a_false_refund_through(monkeypatch):
     assert out["next"] == "revise" and "no refund was issued" in out["messages"][0].content
     final = graph_mod.finish_node(_state(draft=FALSE_ANSWER), {})["final_answer"]
     assert final.startswith("⚠ **Not done:** no refund was issued")
+    assert "processed a full refund" not in final and "16.47" not in final and "Dear Customer" in final
     assert graph_mod.critic_node(_state(draft="Refund of $129.50 issued for order A1003.", evidence=ISSUED))["next"] == "pass"
+
+
+# ---------------------------------------------------------------- found with real Groq and Gemini models
+def test_a_heading_is_not_a_claim():
+    """Qwen on Groq: an honest answer about one refunded and one refused order, under this heading, raised a false alarm."""
+    answer = ("**Refund Confirmation — Orders A1002 and A1003**\n\n- ✅ Full refund of **$129.50** was successfully issued.\n\n"
+              "**Order A1002**\n- ❌ The refund of **$240.00 was NOT issued.**\n- A1002: $0.00 refunded.")
+    assert actions.unbacked_actions(answer, "Refund orders A1002 and A1003 in full.", ISSUED) == []
+
+
+def _calls(name, *args, answers=()):
+    """The tool messages for one model turn with these calls, and how often a human was asked."""
+    asked, answers = [], list(answers)
+    mp = pytest.MonkeyPatch()
+    mp.setattr(graph_mod, "interrupt", lambda payload: asked.append(payload) or (answers.pop(0) if answers else {"approved": True}))
+    scratch, worker = [], "writer" if name == "send_email" else "operations"
+    try:
+        for i, a in enumerate(args):
+            scratch.append(AIMessage(content="", tool_calls=[{"name": name, "args": a, "id": str(i), "type": "tool_call"}]))
+            scratch += graph_mod.make_tool_node(worker)({"task": TASK, "scratch": scratch}, {"configurable": {"thread_id": "calls"}})["scratch"]
+    finally:
+        mp.undo()
+    return [m.content for m in scratch if m.type == "tool"], asked
+
+
+def test_incomplete_calls_are_fixed_or_refused_before_a_human_is_asked():
+    """Gemini left out "to", so one email needed four approvals."""
+    mail = {"subject": "Refund", "body": "Hi Sam, your refund is on its way. Best regards, The team"}
+    out, asked = _calls("send_email", mail, {**mail, "to": "the customer"}, {**mail, "recipient": "sam@example.com"})
+    assert "NOT done" in out[0] and "to:" in out[0] and "not an email address" in out[1]
+    assert out[2].startswith("Email to sam@example.com sent") and len(asked) == 1
+    from app import payments
+
+    payments.seed_orders([{"id": "P1", "customer": "p@example.com", "amount": 1250.0, "days_ago": 1}])
+    out, asked = _calls("issue_refund", {"order_id": "P1", "amount": 1250}, {"order_id": "P1", "amount": "$1,250.00", "reason": "broken"})
+    assert "reason" in out[0] and out[1].startswith("Refund issued") and len(asked) == 1
+
+
+def test_a_rejected_call_is_not_put_to_the_human_again():
+    mail = {"to": "sam@example.com", "subject": "S", "body": "Hi Sam, see you on Friday. Best regards, The team"}
+    out, asked = _calls("send_email", mail, mail, answers=[{"approved": False}])
+    assert out[0].startswith("REJECTED") and out[1].startswith("Duplicate") and len(asked) == 1
+
+
+def test_a_failed_run_says_what_was_already_done(monkeypatch):
+    """Groq's quota ran out after the refund: the error only talked about the quota."""
+    from app import payments, runner
+    from app.db import Run, SessionLocal
+
+    payments.seed_orders([{"id": "F1", "customer": "f@example.com", "amount": 64.0, "days_ago": 1}])
+    with SessionLocal.begin() as s:
+        run = Run(task="Refund order F1 in full and email the customer.")
+        s.add(run)
+        s.flush()
+        rid = run.id
+
+    class Broke:
+        def stream(self, *a, **k):
+            payments.refund("F1", 64.0, "broken", rid)
+            raise RuntimeError("Error code: 429 - Rate limit reached")
+            yield
+    monkeypatch.setattr(runner, "get_graph", lambda: Broke())
+    assert runner.start_run(rid) == "failed"
+    with SessionLocal() as s:
+        error = s.get(Run, rid).error
+    assert error.startswith("Already done before the run stopped: refund of 64.00 for order F1.") and "quota" in error

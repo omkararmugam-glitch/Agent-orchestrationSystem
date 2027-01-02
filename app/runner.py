@@ -15,7 +15,7 @@ from sqlalchemy import func, select, update
 
 from app.checkpoint import get_graph
 from app.config import settings
-from app.db import Escalation, Event, Run, SessionLocal, add_event, set_run
+from app.db import Escalation, Event, OutboxEmail, Refund, Run, SessionLocal, add_event, set_run
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +38,18 @@ def _describe(node: str, update: dict | None) -> list[str]:
     if node == "finish":
         out.append("Final answer:\n" + (update.get("final_answer") or ""))
     return out
+
+
+def _fail(run_id: str, message: str) -> str:
+    """End the run as failed, and say which real actions it had already done: starting it again could repeat them."""
+    with SessionLocal() as s:
+        done = [f"refund of {r.amount:.2f} for order {r.order_id}" for r in s.scalars(select(Refund).where(Refund.run_id == run_id))]
+        done += [f"email to {m.to}" for m in s.scalars(select(OutboxEmail).where(OutboxEmail.run_id == run_id))]
+    if done:
+        message = (f"Already done before the run stopped: {'; '.join(done)}. Starting the task again could repeat this, so only ask "
+                   f"for what is still missing.\n\n{message}")
+    set_run(run_id, status="failed", error=message)
+    return "failed"
 
 
 def friendly_error(e: Exception) -> str:
@@ -113,8 +125,7 @@ def _drive(run_id: str, graph_input) -> str:
         except Exception as e:  # noqa: BLE001
             log.exception("run %s failed", run_id)
             add_event(run_id, "error", traceback.format_exc()[-3000:])
-            set_run(run_id, status="failed", error=friendly_error(e))
-            return "failed"
+            return _fail(run_id, friendly_error(e))
 
 
 def _settle(run_id: str, snap) -> str:
@@ -174,8 +185,7 @@ def recover_run(run_id: str) -> str:
     if run_id in _here or not _claim(run_id, statuses, older_than=cutoff):
         return status
     if tries >= MAX_RECOVERIES:
-        set_run(run_id, status="failed", error=f"The run was interrupted {tries + 1} times and was stopped. Start it again with Rerun.")
-        return "failed"
+        return _fail(run_id, f"The run was interrupted {tries + 1} times and was stopped. You can start it again with Rerun.")
     add_event(run_id, "recovery", "The app restarted while this run was working. It continues from its last saved step.")
     try:
         snap = get_graph().get_state(_config(run_id))
@@ -195,5 +205,4 @@ def recover_run(run_id: str) -> str:
         return _drive(run_id, None)
     except Exception as e:  # noqa: BLE001
         log.exception("run %s could not be recovered", run_id)
-        set_run(run_id, status="failed", error=f"The run was interrupted and could not continue: {friendly_error(e)}")
-        return "failed"
+        return _fail(run_id, f"The run was interrupted and could not continue: {friendly_error(e)}")

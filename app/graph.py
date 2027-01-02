@@ -26,10 +26,12 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 from langgraph.types import interrupt
+from pydantic import ValidationError
 
 from app import actions, vector_memory
 from app.agents import WORKERS
 from app.config import settings
+from app.tools import ALL_TOOLS
 from app.llm import build_chain, solver_candidates
 from app.solver import (HANDOFF_RULE, JUDGE_PROMPT, NEEDS_TEAM, SOLVER_PROMPT, disagreement, final_line, same_answer, solve,
                         with_final_line)
@@ -657,15 +659,45 @@ def to_plain_text(text: str) -> str:
 
 
 def clean_tool_call(call: dict) -> dict:
-    if call["name"] == "send_email" and isinstance(call.get("args", {}).get("body"), str):
-        return {**call, "args": {**call["args"], "body": to_plain_text(call["args"]["body"])}}
-    return call
+    """Repairs small slips of a model, so they don't cost the human an extra approval."""
+    args = dict(call.get("args") or {})
+    if call["name"] == "send_email":
+        if "to" not in args:
+            other = next((k for k in ("recipient", "recipient_email", "to_email", "email", "address") if args.get(k)), None)
+            if other:
+                args["to"] = args.pop(other)
+        if isinstance(args.get("body"), str):
+            args["body"] = to_plain_text(args["body"])
+    if call["name"] == "issue_refund" and isinstance(args.get("amount"), str):
+        try:
+            args["amount"] = float(args["amount"].strip().lstrip("$€£").replace(",", ""))
+        except ValueError:
+            pass  # tool_call_problem explains it to the model
+    return {**call, "args": args}
+
+
+EMAIL_ADDRESS = re.compile(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+")
+
+
+def _bad_arguments(call: dict) -> str | None:
+    """Missing or malformed arguments of a sensitive tool: such a call can't work, so nobody should have to approve it."""
+    if call["name"] not in settings.sensitive_tools or call["name"] not in ALL_TOOLS:
+        return None
+    try:
+        ALL_TOOLS[call["name"]].tool_call_schema.model_validate(call.get("args") or {})
+    except ValidationError as e:
+        what = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg'].lower()}" for x in e.errors()[:4])
+        return f"{call['name']} NOT done: wrong arguments ({what}). Call it again with all arguments. Do not ask the human about this."
+    if call["name"] == "send_email" and not EMAIL_ADDRESS.search(str(call["args"]["to"])):
+        return (f"send_email NOT done: '{call['args']['to']}' is not an email address. Call it again with the address from the task "
+                "or the order records.")
+    return None
 
 
 CJK = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]")
 
 
-def tool_call_problem(call: dict) -> str | None:
+def tool_call_problem(call: dict, run_id: str | None = None) -> str | None:
     """Problems found before a human is asked to approve a call: a refund the policy forbids (no point asking),
     or an email body the model cut off mid-sentence (seen with some free models, whose tool arguments stop
     at ~1,000 characters), so the human never has to approve half an email."""
@@ -677,8 +709,10 @@ def tool_call_problem(call: dict) -> str | None:
             amount = float(str(args.get("amount", "")).replace("$", "").replace(",", ""))
         except ValueError:
             return "issue_refund NOT done: the amount is not a number. Call it again with a numeric amount."
-        _, problem = check_refund(str(args.get("order_id", "")), amount)
-        return f"issue_refund NOT done. {problem}" if problem else None
+        _, problem = check_refund(str(args.get("order_id", "")), amount, run_id)
+        return f"issue_refund NOT done. {problem}" if problem else _bad_arguments(call)
+    if bad := _bad_arguments(call):
+        return bad
     if call["name"] != "send_email":
         return None
     body = str(call.get("args", {}).get("body", "")).rstrip()
@@ -702,8 +736,18 @@ def make_tool_node(name: str):
 
     def tool_node(state: State, config: RunnableConfig) -> dict:
         calls = [clean_tool_call(c) for c in state["scratch"][-1].tool_calls]
-        broken = {c["id"]: problem for c in calls if (problem := tool_call_problem(c))}
-        calls_ok = [c for c in calls if c["id"] not in broken]
+        run_id = ((config or {}).get("configurable") or {}).get("thread_id")
+        broken = {c["id"]: problem for c in calls if (problem := tool_call_problem(c, run_id))}
+        earlier = {}
+        for m in state["scratch"][:-1]:
+            if isinstance(m, AIMessage):
+                for ec in m.tool_calls or []:
+                    earlier[ec["id"]] = (ec["name"], json.dumps(clean_tool_call(ec)["args"], sort_keys=True))
+        results = {m.tool_call_id: m.content for m in state["scratch"] if isinstance(m, ToolMessage)}
+        seen = {sig: results.get(cid, "") for cid, sig in earlier.items()}
+        # A call that was already made in this loop is skipped below, so the human isn't asked about it again.
+        calls_ok = [c for c in calls if c["id"] not in broken
+                    and (c["name"], json.dumps(c["args"], sort_keys=True)) not in seen]
         already = already_sent(state.get("evidence", []) or [])
         repeats = {c["id"] for c in calls_ok if c["name"] == "send_email" and str(c["args"].get("to", "")).lower() in already}
         sensitive = [c for c in calls_ok if c["name"] in settings.sensitive_tools and c["id"] not in repeats]
@@ -715,13 +759,6 @@ def make_tool_node(name: str):
                 "calls": [{"name": c["name"], "args": c["args"]} for c in sensitive],
             }) or {}
             approved, note = bool(decision.get("approved")), decision.get("note", "")
-        earlier = {}
-        for m in state["scratch"][:-1]:
-            if isinstance(m, AIMessage):
-                for ec in m.tool_calls or []:
-                    earlier[ec["id"]] = (ec["name"], json.dumps(ec["args"], sort_keys=True))
-        results = {m.tool_call_id: m.content for m in state["scratch"] if isinstance(m, ToolMessage)}
-        seen = {sig: results.get(cid, "") for cid, sig in earlier.items()}
         out = []
         for c in calls:
             sig = (c["name"], json.dumps(c["args"], sort_keys=True))
@@ -813,7 +850,7 @@ def finish_node(state: State, config: RunnableConfig) -> dict:
         answer += ("\n\n⚠ Unverified: these sources did not come from any tool result and may be inaccurate: "
                    + "; ".join(missing[:5]))
     if false_claims:
-        answer = actions.warning(false_claims) + answer
+        answer = actions.corrected(answer, state["task"], state.get("evidence"))
     run_id = config.get("configurable", {}).get("thread_id")
     vector_memory.remember(f"Past task: {state['task']}\nOutcome: {answer[:1500]}", kind="run_summary", run_id=run_id)
     if settings.reflection_enabled and state.get("route") != "solve":  # nothing to learn about delegation there

@@ -171,7 +171,7 @@ def test_crash_during_an_approved_refund_continues_and_pays_once(monkeypatch, pa
     assert runner.recover_run(rid) == "completed"
     with SessionLocal() as s:
         assert [r.amount for r in s.scalars(select(Refund).where(Refund.run_id == rid))] == [50.0]
-    assert "50.00" in _get(rid)["final_answer"]
+    assert "Refund issued: 50.00" in _get(rid)["final_answer"] and "refused" not in _get(rid)["final_answer"]
 
 
 def test_recovery_never_reuses_an_older_approval():

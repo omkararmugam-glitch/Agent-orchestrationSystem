@@ -136,7 +136,7 @@ The [guide](docs/GUIDE.md) covers Docker, free deployment on Streamlit Cloud, ot
 pytest -q
 ```
 
-158 tests cover delegation, memory, approvals, the solver route, the sandbox, model fallback, login, crash recovery, simultaneous refunds and the API. They use the offline stand-in, so they need no key. GitHub runs them on every pull request, on both SQLite and PostgreSQL.
+162 tests cover delegation, memory, approvals, the solver route, the sandbox, model fallback, login, crash recovery, simultaneous refunds and the API. They use the offline stand-in, so they need no key. GitHub runs them on every pull request, on both SQLite and PostgreSQL.
 
 ## Built to fail safely
 
@@ -144,7 +144,7 @@ Language models make mistakes, so the important checks are plain code that no mo
 
 | What can go wrong | What the system does |
 |---|---|
-| **An agent says it did something it didn't** | Every claim of a refund, sent email or deletion is compared with what the tools really did. A false claim goes back for correction. If it is still there at the end, the answer opens with a clear warning. |
+| **An agent says it did something it didn't** | Every claim of a refund, sent email or deletion is compared with what the tools really did. A false claim goes back for correction. If it is still there at the end, it is removed and the answer opens with a clear warning. |
 | **A stranger opens the live demo** | Visitors can look around and start a limited number of runs. Only the owner can approve, answer or delete. |
 | **The app crashes during a run** | The run continues from its last saved step. An answer you gave is only reused for the exact request it was given to. |
 | **Two approvals arrive at once** | The order is locked while a refund is paid, so it is paid only once. A step repeated after a crash doesn't pay or email twice. |

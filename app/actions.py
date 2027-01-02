@@ -24,7 +24,7 @@ _BE = r"(?:(?:\b(?:have|has|had|was|were|is|are)\b|['’](?:ve|s))\s+(?:[\w$€�
 CLAIMS = {
     "refund": (re.compile(r"(?i)refund"),
                re.compile(rf"(?i){_BE}(?:issued|processed|completed?|refunded|sent|made|initiated|credited|returned)\b"
-                          r"|\brefund(?: of \S+)? (?:issued|processed|completed?|successful|confirmation)\b"
+                          r"|\brefund(?: of \S+)? (?:issued|processed|completed?|successful)\b"
                           r"|\b(?:amount|total) refunded\b|\brefund is on its way\b")),
     "email": (re.compile(r"(?i)\b(?:e-?mail|message)"),
               re.compile(rf"(?i){_BE}(?:sent|e-?mailed|delivered)\b|\be-?mail(?: to \S+)? (?:sent|delivered)\b")),
@@ -92,6 +92,11 @@ def _refund_problem(sentence: str, task: str, evidence: list[str]) -> str | None
 
 def unbacked_actions(answer: str, task: str, evidence: list[str] | None) -> list[str]:
     """What the answer says was done although no tool result of this run shows it, e.g. ["no refund was issued"]."""
+    return list(dict.fromkeys(problem for _, problem in _false_claims(answer, task, evidence)))
+
+
+def _false_claims(answer: str, task: str, evidence: list[str] | None) -> list[tuple[str, str]]:
+    """(sentence, what is wrong with it)"""
     evidence = evidence or []
     problems = []
     if not any(asks_for(kind, task) for kind in ASKS):
@@ -104,10 +109,17 @@ def unbacked_actions(answer: str, task: str, evidence: list[str] | None) -> list
                 proof = "send_email: Email to " if kind == "email" else "delete_memory: Deleted memory"
                 problem = None if any(e.startswith(proof) for e in evidence) else WHAT[kind]
             if problem:
-                problems.append(problem)
-    return list(dict.fromkeys(problems))
+                problems.append((sentence, problem))
+    return problems
 
 
-def warning(problems: list[str]) -> str:
-    """Goes above the answer, so nobody reads or forwards the false statement first."""
-    return (f"⚠ **Not done:** {'; '.join(problems)}. The text below says otherwise, so do not pass it on as it is.\n\n")
+def corrected(answer: str, task: str, evidence: list[str] | None) -> str:
+    """The answer with a warning on top and the false sentences taken out, so nobody reads or forwards them. The original text
+    stays in the run's timeline."""
+    false = _false_claims(answer, task, evidence)
+    if not false:
+        return answer
+    for sentence in dict.fromkeys(sentence for sentence, _ in false):
+        answer = answer.replace(sentence, "[removed: this did not happen]")
+    what = "; ".join(dict.fromkeys(problem for _, problem in false))
+    return f"⚠ **Not done:** {what}. The text below said otherwise, and those sentences were removed.\n\n{answer}"
