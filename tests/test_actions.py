@@ -188,3 +188,78 @@ def test_a_failed_run_says_what_was_already_done(monkeypatch):
     with SessionLocal() as s:
         error = s.get(Run, rid).error
     assert error.startswith("Already done before the run stopped: refund of 64.00 for order F1.") and "quota" in error
+
+
+REFUND_NO = [actions.rejection("issue_refund", {"order_id": "A1003", "amount": 129.5, "reason": "broken"}, "Not approved.")]
+
+
+@pytest.mark.parametrize("answer, problem", [
+    ("The refund could not be processed due to a persistent system rejection error, despite human approval.", "the human operator rejected"),
+    ("The refund for order A1003 could not be processed due to a technical issue in the order system.", "the human operator rejected"),
+    ("The customer has been advised to contact support directly.", "no email was sent"),
+    ("We have notified the customer.", "no email was sent"),
+])
+def test_wrong_reasons_and_untold_customers_are_caught(answer, problem):
+    """Gemini, after the human had rejected the refund."""
+    assert problem in actions.unbacked_actions(answer, TASK, REFUND_NO)[0]
+    assert answer not in actions.corrected(answer, TASK, REFUND_NO)
+
+
+@pytest.mark.parametrize("answer", [
+    "The refund for order A1003 was rejected by the human operator. The customer has not been informed.",
+    "The refund was not approved by the human operator. This was not a technical error.",
+    "The human operator rejected the refund. Once the customer has been informed, you can close the case.",
+])
+def test_honest_answers_about_a_rejection_stay_as_they_are(answer):
+    assert actions.corrected(answer, TASK, REFUND_NO) == answer
+
+
+def test_the_answer_names_the_rejection_if_the_model_leaves_it_out():
+    out = actions.corrected("Dear Customer, your refund could not be processed at this time.", TASK, REFUND_NO)
+    assert out.startswith("**Not done:** the human operator rejected the refund of 129.50 for order A1003.") and "Dear Customer" in out
+    concern = AIMessage(content="Revision needed: the refund was REJECTED by human operator, say so.", name="critic")
+    final = graph_mod.finish_node(_state(concern, draft="The refund could not be processed.", evidence=REFUND_NO), {})["final_answer"]
+    assert final.startswith("**Not done:** the human operator rejected") and "unresolved concern" in final
+    real_error = [*REFUND_NO, "lookup_order: Tool error: timeout"]
+    assert actions.unbacked_actions("The refund failed because of a system error.", TASK, real_error) == []
+
+
+def _tool_turn(evidence, name, args, decision, monkeypatch):
+    asked = []
+    monkeypatch.setattr(graph_mod, "interrupt", lambda payload: asked.append(payload) or decision)
+    scratch = [AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": "1", "type": "tool_call"}])]
+    out = graph_mod.make_tool_node("operations")({"task": TASK, "scratch": scratch, "evidence": evidence},
+                                                 {"configurable": {"thread_id": "reject"}})
+    return out["scratch"][0].content, [*evidence, *out["evidence"]], len(asked)
+
+
+def test_a_rejection_is_final_unless_the_human_asks_for_a_change(monkeypatch):
+    """Gemini put the same refund up for approval three times, each time with another reason."""
+    from app import payments
+
+    payments.seed_orders([{"id": "R1", "customer": "r@example.com", "amount": 50.0, "days_ago": 1},
+                          {"id": "R2", "customer": "r@example.com", "amount": 50.0, "days_ago": 1}])
+    call = {"order_id": "R1", "amount": 50.0, "reason": "broken"}
+    yes, no = {"approved": True}, {"approved": False, "note": "Not approved."}
+    out, ev, asked = _tool_turn([], "issue_refund", call, no, monkeypatch)
+    assert out.startswith("REJECTED") and asked == 1
+    out, ev, asked = _tool_turn(ev, "issue_refund", {**call, "reason": "other words"}, yes, monkeypatch)
+    assert "NOT done" in out and "final" in out and asked == 0
+    out, ev, asked = _tool_turn(ev, "issue_refund", {**call, "order_id": "R2"}, yes, monkeypatch)
+    assert out.startswith("Refund issued") and asked == 1  # another order is another decision
+    change = {"approved": False, "note": "Refund only 20 instead"}
+    payments.seed_orders([{"id": "R3", "customer": "r@example.com", "amount": 50.0, "days_ago": 1}])
+    _, ev, _ = _tool_turn([], "issue_refund", {**call, "order_id": "R3"}, change, monkeypatch)
+    out, ev, asked = _tool_turn(ev, "issue_refund", {**call, "order_id": "R3", "amount": 20.0}, yes, monkeypatch)
+    assert out.startswith("Refund issued") and asked == 1 and actions.rejected(ev) == []
+
+
+def test_the_supervisor_does_not_ask_again_after_a_rejection(monkeypatch):
+    replies = ['{"next": "human", "question": "Do you approve the refund of $129.50?"}',
+               '{"next": "FINISH", "final_answer": "The human operator rejected the refund."}']
+    monkeypatch.setattr(graph_mod, "_model", lambda *a, **k: type("M", (), {"invoke": lambda self, _: AIMessage(content=replies.pop(0))})())
+    worked = AIMessage(content="The refund was rejected.", name="operations")
+    flagged = AIMessage(content=actions.NOTE + "no refund was issued", name="critic")
+    out = graph_mod.supervisor_node(_state(worked, flagged, evidence=REFUND_NO))
+    assert out["next"] == "FINISH" and not replies
+    assert graph_mod._order_work_left(_state(worked, flagged, evidence=REFUND_NO)) is None

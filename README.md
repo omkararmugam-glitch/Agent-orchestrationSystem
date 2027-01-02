@@ -136,7 +136,7 @@ The [guide](docs/GUIDE.md) covers Docker, free deployment on Streamlit Cloud, ot
 pytest -q
 ```
 
-162 tests cover delegation, memory, approvals, the solver route, the sandbox, model fallback, login, crash recovery, simultaneous refunds and the API. They use the offline stand-in, so they need no key. GitHub runs them on every pull request, on both SQLite and PostgreSQL.
+172 tests cover delegation, memory, approvals, the solver route, the sandbox, model fallback, login, crash recovery, simultaneous refunds and the API. They use the offline stand-in, so they need no key. GitHub runs them on every pull request, on both SQLite and PostgreSQL.
 
 ## Built to fail safely
 

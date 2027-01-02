@@ -388,6 +388,9 @@ def planner_node(state: State) -> dict:
             "messages": [AIMessage(content=f"Plan ({level}):\n{plan}", name="planner")]}
 
 
+ABOUT_AN_ACTION = re.compile(r"(?i)\b(?:refund|e-?mail|send|approv|reject|confirm|proceed|authori[sz])")
+
+
 def supervisor_node(state: State) -> dict:
     steps = state.get("steps", 0) + 1
     clear = [RemoveMessage(id=REMOVE_ALL_MESSAGES)]
@@ -400,8 +403,10 @@ def supervisor_node(state: State) -> dict:
     system = SUPERVISOR_PROMPT.format(workers=_workers_text(), memories=_bullets(state.get("memories")),
                                       lessons=_bullets(state.get("lessons")), plan=state.get("plan") or "(no plan)",
                                       choices="|".join([*WORKERS, "human", "FINISH"]))
+    no = actions.rejection_note(state.get("evidence"))
     prompt = [SystemMessage(content=system),
-              HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\nWhat next? JSON only.")]
+              HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\n"
+                                   f"{no + chr(10) * 2 if no else ''}What next? JSON only.")]
     model = _model("supervisor", json_mode=True)
     if _needs_signoff(state):
         q = (f"This task may involve money, legal, security or an irreversible action: '{state['task']}'. "
@@ -421,6 +426,10 @@ def supervisor_node(state: State) -> dict:
                 sum(1 for d in past if d[0] == "human") >= settings.max_human_questions:
             prompt += [reply, HumanMessage(content="You have asked the human enough questions. Do not ask again: "
                                                    "have the writer answer with what is known, or FINISH.")]
+            decision = None
+            continue
+        if decision["next"] == "human" and no and ABOUT_AN_ACTION.search(decision.get("question") or decision.get("instructions") or ""):
+            prompt += [reply, HumanMessage(content=no + " Do whatever else the task needs, or FINISH.")]
             decision = None
             continue
         if decision["next"] == "human" and _memory_unsearched(state):
@@ -473,7 +482,8 @@ def _order_work_left(state: State) -> dict | None:
     """Deterministic guardrail: a refund task that names an order goes to operations before anyone writes about it. Small
     supervisor models sent it to the researcher, who took an unrelated web page for the order."""
     task, msgs = state["task"], state.get("messages", [])
-    ids = actions.order_ids(task)
+    no = {key for tool, key, _ in actions.rejected(state.get("evidence"), final_only=True) if tool == "issue_refund"}
+    ids = [oid for oid in actions.order_ids(task) if oid.lower() not in no]
     if not ids or not actions.asks_for("refund", task):
         return None
     if any(getattr(m, "name", "") == "human_operator" and actions.DECLINED.search(str(m.content)) for m in msgs):
@@ -631,6 +641,9 @@ def make_worker_node(name: str):
                 and not str(m.content).startswith(("REJECTED", "Duplicate", "Already", f"{m.name} NOT", f"{m.name} failed"))]
         if done:  # make side effects explicit, so the supervisor doesn't ask for them again
             text += "\n\nDone (with the human's approval): " + "; ".join(d[:200] for d in done)
+        if any(isinstance(m, ToolMessage) and "REJECTED by human operator" in str(m.content) for m in scratch) and \
+                (no := actions.rejection_note(state.get("evidence"))):
+            text += "\n\n" + no  # models reported a rejection as a system error, or as open
         return {"messages": [AIMessage(content=text, name=name)]}
 
     return worker_node
@@ -738,6 +751,11 @@ def make_tool_node(name: str):
         calls = [clean_tool_call(c) for c in state["scratch"][-1].tool_calls]
         run_id = ((config or {}).get("configurable") or {}).get("thread_id")
         broken = {c["id"]: problem for c in calls if (problem := tool_call_problem(c, run_id))}
+        final = {(tool, key): what for tool, key, what in actions.rejected(state.get("evidence"), final_only=True)}
+        for c in calls:
+            if c["id"] not in broken and (what := final.get((c["name"], actions.target(c["name"], c["args"])))):
+                broken[c["id"]] = (f"{c['name']} NOT done: REJECTED by human operator earlier in this run ({what}). That is final. "
+                                   "Do not try again. Report that the human rejected it.")
         earlier = {}
         for m in state["scratch"][:-1]:
             if isinstance(m, AIMessage):
@@ -784,6 +802,8 @@ def make_tool_node(name: str):
                     out.append(ToolMessage(content=f"Tool error: {e}", tool_call_id=c["id"], name=c["name"]))
         evidence = [f"{m.name}: {str(m.content)[:3000]}" for m in out
                     if isinstance(m, ToolMessage) and not str(m.content).startswith(("Duplicate call", "REJECTED", "Already sent"))]
+        if not approved:
+            evidence += [actions.rejection(c["name"], c["args"], note) for c in sensitive]
         return {"scratch": out, "evidence": evidence}
 
     return tool_node
@@ -815,12 +835,15 @@ def critic_node(state: State) -> dict:
                 "messages": [AIMessage(content=note, name="critic")]}
     false_claims = actions.unbacked_actions(answer, state["task"], state.get("evidence"))
     if false_claims:
-        note = (actions.NOTE + "; ".join(false_claims) + "\nSuggestion: have the right worker do it with their tool now, "
-                "or say plainly that it was not done. If the task did not ask for it, just remove the claim.")
+        note = actions.NOTE + "; ".join(false_claims) + "\nSuggestion: " + (
+            actions.rejection_note(state.get("evidence"))
+            or "have the right worker do it with their tool now, or say plainly that it was not done. If the task did not ask for "
+               "it, just remove the claim.")
         return {"next": "revise", "revisions": state.get("revisions", 0) + 1,
                 "messages": [AIMessage(content=note, name="critic")]}
     prompt = [SystemMessage(content=CRITIC_PROMPT),
               HumanMessage(content=f"TASK: {state['task']}\n\nTRANSCRIPT:\n{transcript(state)}\n\n"
+                                   f"{actions.rejection_note(state.get('evidence'))}\n\n"
                                    f"PROPOSED FINAL ANSWER:\n{answer}\n\n"
                                    "Your verdict as a JSON object only.")]
     try:
@@ -839,7 +862,7 @@ def critic_node(state: State) -> dict:
 def finish_node(state: State, config: RunnableConfig) -> dict:
     answer = _draft_answer(state)
     missing = ungrounded_sources(answer, _evidence_text(state))
-    false_claims = actions.unbacked_actions(answer, state["task"], state.get("evidence"))
+    answer = actions.corrected(answer, state["task"], state.get("evidence"))
     last_critic = next((m for m in reversed(state.get("messages", [])) if getattr(m, "name", "") == "critic"), None)
     if last_critic is not None and str(last_critic.content).startswith("Revision needed") and not missing \
             and not str(last_critic.content).startswith(actions.NOTE):
@@ -849,8 +872,6 @@ def finish_node(state: State, config: RunnableConfig) -> dict:
     if missing:  # revisions ran out: be honest with the user rather than silently pass it on
         answer += ("\n\n⚠ Unverified: these sources did not come from any tool result and may be inaccurate: "
                    + "; ".join(missing[:5]))
-    if false_claims:
-        answer = actions.corrected(answer, state["task"], state.get("evidence"))
     run_id = config.get("configurable", {}).get("thread_id")
     vector_memory.remember(f"Past task: {state['task']}\nOutcome: {answer[:1500]}", kind="run_summary", run_id=run_id)
     if settings.reflection_enabled and state.get("route") != "solve":  # nothing to learn about delegation there

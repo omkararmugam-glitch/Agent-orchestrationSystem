@@ -6,6 +6,7 @@ It only looks at tasks that ask for the action, so a question that merely mentio
 """
 from __future__ import annotations
 
+import json
 import re
 
 _START = (r"(?:^|[.!?,;:\n]\s*|\b(?:please|and|then|also|can you|could you|should|must|(?:want|need|like|ask|asked|wants|needs)"
@@ -39,8 +40,65 @@ ISSUED = re.compile(r"issue_refund: Refund issued: ([\d.]+) to \S+ for order (\S
 EARLIER = re.compile(r"Order (\S+): [^\n]*?already refunded (\d+(?:\.\d+)?)")
 DECLINED = re.compile(r"(?i)^\W*(?:no|nope|stop|reject(?:ed)?|den(?:y|ied)|decline[d]?|cancel|never ?mind|do not|don['’]t)\b")
 
+# "The customer has been informed": also says that a message went out.
+INFORMED = re.compile(
+    r"\b(?:(?:[Cc]ustomer|[Cc]lient|[Uu]ser|[Rr]ecipient|[Tt]hey|[Hh]e|[Ss]he|\S+@\S+)(?:\s*\([^)\n]*\)|\s+\S+@\S+)?\s+"
+    r"(?:(?:has|have|had)\s+(?:\w+ly\s+|also\s+|already\s+)?been|was|were)\s+(?:\w+ly\s+|also\s+|already\s+)?"
+    r"(?:advised|informed|notified|contacted|told|alerted)"
+    r"|(?:I|[Ww]e|[Tt]eam)(?:['’]ve|\s+ha(?:ve|s))?\s+(?:\w+ly\s+|also\s+|already\s+)?(?:advised|informed|notified|contacted|told|alerted)\s+"
+    r"(?:the\s+|our\s+)?(?:customer|client|user|recipient|them|him|her|\S+@\S+))\b")
+# Blaming a fault for something that the human operator rejected.
+BLAMES_A_FAULT = re.compile(r"(?i)\b(?:technical|system|software|persistent|tool|server|internal)\W+(?:\w+\W+){0,3}?"
+                            r"(?:issues?|errors?|problems?|faults?|failures?|limitations?|difficult(?:y|ies))\b")
+SAYS_REJECTED = re.compile(r"(?i)\b(?:reject|declin|den(?:y|ied)|refus|(?:not|n['’]t|without|never)\W+(?:\w+\W+){0,2}?approv)")
+BY_A_HUMAN = re.compile(r"(?i)\b(?:human|operator|approv\w*)\b")
+# A note that asks for a different version, so the team may try once more. Any other rejection is final.
+WANTS_CHANGES = re.compile(r"(?i)\b(?:instead|change|only|use|make it|rather|shorter|longer|add|remove|should|but|try|say|fix|correct|"
+                           r"rewrite|revise|mention|include)\b")
+REJECTED = re.compile(r"^(\w+): REJECTED by the human operator \((final|may be revised)\): (.+?) \[(.*)\]$")
+KIND_OF = {"issue_refund": "refund", "send_email": "email", "delete_memory": "memory"}
+
 WHAT = {"refund": "no refund was issued", "email": "no email was sent", "memory": "no memory was deleted"}
 NOTE = "Revision needed: the answer claims an action that did not happen: "
+
+
+def target(tool: str, args: dict) -> str:
+    """What a sensitive call acts on: the same order or recipient is the same action, whatever reason or wording goes with it."""
+    key = {"issue_refund": "order_id", "send_email": "to"}.get(tool)
+    return str(args.get(key, "")).strip().lstrip("#").lower() if key else json.dumps(args, sort_keys=True, default=str)
+
+
+def rejection(tool: str, args: dict, note: str = "") -> str:
+    """The evidence line that records the human's no."""
+    if tool == "issue_refund":
+        what = f"the refund of {float(args['amount']):.2f} for order {args['order_id']}"
+    elif tool == "send_email":
+        what = f"the email to {args['to']}"
+    else:
+        what = f"the action {tool}"
+    state = "may be revised" if WANTS_CHANGES.search(note or "") else "final"
+    return f"{tool}: REJECTED by the human operator ({state}): {what} [{target(tool, args)}]"
+
+
+def rejected(evidence: list[str] | None, final_only: bool = False) -> list[tuple[str, str, str]]:
+    """(tool, target, description) of every action the human rejected and that was not done later in the run."""
+    evidence = evidence or []
+    text = "\n".join(evidence)
+    done = {("issue_refund", oid.lstrip("#").lower()) for _, oid in ISSUED.findall(text)}
+    done |= {("send_email", to.lower()) for to in re.findall(r"send_email: Email to (\S+) sent", text)}
+    last = {}
+    for e in evidence:
+        if m := REJECTED.match(e):
+            last[(m.group(1), m.group(4))] = (m.group(2), m.group(3))
+    return [(tool, key, what) for (tool, key), (state, what) in last.items()
+            if (tool, key) not in done and (state == "final" or not final_only)]
+
+
+def rejection_note(evidence: list[str] | None) -> str:
+    """What the models must know about the human's final decisions, or ""."""
+    what = "; ".join(w for _, _, w in rejected(evidence, final_only=True))
+    return what and (f"The human operator rejected {what}. This is their final decision, also if they said yes to an earlier question. "
+                     "It is not an error. Do not try it again or ask about it again. The answer must say that the human rejected it.")
 
 
 def order_ids(text: str) -> list[str]:
@@ -59,15 +117,19 @@ def asks_for(kind: str, task: str) -> bool:
     return bool(ASKS[kind].search(task or ""))
 
 
+def _sentences(text: str) -> list[str]:
+    return [x.strip() for x in re.split(r"(?<=[.!?])\s+|\n+", text or "") if x.strip()]
+
+
 def _claims(kind: str, answer: str) -> list[str]:
     topic, done = CLAIMS[kind]
     out = []
-    for sentence in re.split(r"(?<=[.!?])\s+|\n+", answer or ""):
+    for sentence in _sentences(answer):
         if not topic.search(sentence) or THEIR_MESSAGE.search(sentence):
             continue
         m = done.search(sentence)
         if m and not NOT_A_CLAIM.search(sentence[:m.end()]) and not re.search(r"(?i)refunded:?\s+[$€£]?0(?:\.0+)?\b(?!\.?\d)", sentence):
-            out.append(sentence.strip())
+            out.append(sentence)
     return out
 
 
@@ -91,7 +153,8 @@ def _refund_problem(sentence: str, task: str, evidence: list[str]) -> str | None
 
 
 def unbacked_actions(answer: str, task: str, evidence: list[str] | None) -> list[str]:
-    """What the answer says was done although no tool result of this run shows it, e.g. ["no refund was issued"]."""
+    """What the answer says was done although no tool result of this run shows it, e.g. ["no refund was issued"].
+    Also a made-up technical error where the human operator had rejected the action."""
     return list(dict.fromkeys(problem for _, problem in _false_claims(answer, task, evidence)))
 
 
@@ -102,7 +165,11 @@ def _false_claims(answer: str, task: str, evidence: list[str] | None) -> list[tu
     if not any(asks_for(kind, task) for kind in ASKS):
         return []
     for kind in ASKS:  # all kinds: even strong models add "a confirmation email has been sent" to a refund
-        for sentence in _claims(kind, answer):
+        claims = _claims(kind, answer)
+        if kind == "email" and not INFORMED.search(task):
+            claims += [x for x in _sentences(answer) if x not in claims and (m := INFORMED.search(x))
+                       and not NOT_A_CLAIM.search(x[:m.end()])]
+        for sentence in claims:
             if kind == "refund":
                 problem = _refund_problem(sentence, task, evidence)
             else:
@@ -110,6 +177,11 @@ def _false_claims(answer: str, task: str, evidence: list[str] | None) -> list[tu
                 problem = None if any(e.startswith(proof) for e in evidence) else WHAT[kind]
             if problem:
                 problems.append((sentence, problem))
+    if not any("Tool error" in e for e in evidence):
+        for tool, _, what in rejected(evidence):
+            topic = CLAIMS[KIND_OF[tool]][0] if tool in KIND_OF else re.compile("")
+            problems += [(x, f"the human operator rejected {what}, there was no technical error") for x in _sentences(answer)
+                         if topic.search(x) and (m := BLAMES_A_FAULT.search(x)) and not NOT_A_CLAIM.search(x[max(0, m.start() - 12):m.end()])]
     return problems
 
 
@@ -118,8 +190,19 @@ def corrected(answer: str, task: str, evidence: list[str] | None) -> str:
     stays in the run's timeline."""
     false = _false_claims(answer, task, evidence)
     if not false:
-        return answer
+        return _with_rejections(answer, evidence)
     for sentence in dict.fromkeys(sentence for sentence, _ in false):
-        answer = answer.replace(sentence, "[removed: this did not happen]")
+        answer = answer.replace(sentence, "[removed: not true]")
     what = "; ".join(dict.fromkeys(problem for _, problem in false))
-    return f"⚠ **Not done:** {what}. The text below said otherwise, and those sentences were removed.\n\n{answer}"
+    answer = f"⚠ **Not done:** {what}. The text below said otherwise, and those sentences were removed.\n\n{answer}"
+    return _with_rejections(answer, evidence)
+
+
+def _with_rejections(answer: str, evidence: list[str] | None) -> str:
+    """Names the human's decision where the answer leaves it out ("could not be processed at this time")."""
+    left_out = []
+    for tool, _, what in rejected(evidence):
+        topic = CLAIMS[KIND_OF[tool]][0] if tool in KIND_OF else re.compile("")
+        if not any(topic.search(x) and SAYS_REJECTED.search(x) and BY_A_HUMAN.search(x) for x in _sentences(answer)):
+            left_out.append(what)
+    return f"**Not done:** the human operator rejected {' and '.join(left_out)}.\n\n{answer}" if left_out else answer
